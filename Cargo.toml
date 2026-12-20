@@ -1,0 +1,13 @@
+[package]
+name = "feather"
+version = "0.1.0"
+edition = "2021"
+description = "A small, bounded-memory Linux compositor core"
+
+[lib]
+name = "feather"
+path = "src/lib.rs"
+
+[[bin]]
+name = "feather"
+path = "src/main.rs"

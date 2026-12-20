@@ -1,0 +1,870 @@
+//! Bounded codec for the Feather v1 client protocol.
+//!
+//! Every message has a 12-byte header followed by its payload:
+//!
+//! | Offset | Size | Meaning |
+//! | --- | --- | --- |
+//! | 0 | 4 | ASCII magic `FTHR` |
+//! | 4 | 1 | Protocol version (`1`) |
+//! | 5 | 1 | Message type |
+//! | 6 | 2 | Reserved flags; must be zero |
+//! | 8 | 4 | Payload length in bytes |
+//!
+//! All multibyte integers use little-endian byte order. Message types are 1
+//! (set solid layer), 2 (remove layer), 3 (request frame), 4 (flush),
+//! 5 (begin RGBA surface upload), 6 (upload a sequential byte chunk), and
+//! 7 (commit a complete upload), and 8 (request fullscreen DMA-BUF scanout).
+//! Set-solid-layer payloads contain a `u64` layer id, four `u32` rectangle
+//! fields (`x`, `y`, `width`, `height`), then four RGBA bytes. Remove-layer
+//! payloads contain only a `u64` id. Request-frame and flush have no payload.
+//! Begin-surface contains a `u64` id, a `u32` pixel format (`1` = RGBA8),
+//! and four `u32` values (position and dimensions); chunk contains a `u64`
+//! id, `u32` byte offset, and 1..=16 KiB
+//! of data; commit contains only a `u64` id. The maximum complete frame is
+//! 16,408 bytes.
+//! A direct-scanout request contains width, height, fourcc, a plane count,
+//! then up to four `(stride, offset, modifier)` records. Its DMA-BUF
+//! descriptors travel with the frame through Feather's bounded FD transport.
+//! There are no optional fields, padding, or trailing bytes. These rules
+//! describe Feather's native protocol.
+//!
+//! Pixel data uses tightly packed RGBA8 rows. Chunks are bounded and carry a
+//! contiguous byte offset.
+
+use std::fmt;
+
+pub const MAGIC: [u8; 4] = *b"FTHR";
+pub const VERSION: u8 = 1;
+pub const HEADER_LENGTH: usize = 12;
+pub const MAX_CHUNK_LENGTH: usize = 16 * 1024;
+pub const FORMAT_RGBA8888: u32 = 1;
+pub const MAX_DMABUF_PLANES: usize = 4;
+pub const MAX_PAYLOAD_LENGTH: usize = MAX_CHUNK_LENGTH + 12;
+pub const MAX_FRAME_LENGTH: usize = HEADER_LENGTH + MAX_PAYLOAD_LENGTH;
+
+const SET_SOLID_LAYER: u8 = 1;
+const REMOVE_LAYER: u8 = 2;
+const REQUEST_FRAME: u8 = 3;
+const FLUSH: u8 = 4;
+const BEGIN_SURFACE: u8 = 5;
+const SURFACE_CHUNK: u8 = 6;
+const COMMIT_SURFACE: u8 = 7;
+const DIRECT_SCANOUT: u8 = 8;
+const SET_LAYER_PAYLOAD_LENGTH: usize = 28;
+const REMOVE_LAYER_PAYLOAD_LENGTH: usize = 8;
+const DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH: usize = 16;
+const DIRECT_SCANOUT_PLANE_LENGTH: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurfaceRequest {
+    Begin {
+        id: u64,
+        format: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    Chunk {
+        id: u64,
+        offset: u32,
+        bytes: Vec<u8>,
+    },
+    Commit {
+        id: u64,
+    },
+}
+
+/// Geometry and color data for one solid-color layer request.
+///
+/// Coordinates and dimensions are unsigned pixel values. `color` is in RGBA
+/// byte order and is intentionally represented independently of compositor
+/// types so this module remains usable as a standalone codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolidLayer {
+    pub id: u64,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color: [u8; 4],
+}
+
+/// Layout metadata for one DMA-BUF plane in a fullscreen scanout request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmabufPlane {
+    pub stride: u32,
+    pub offset: u32,
+    pub modifier: u64,
+}
+
+/// A single request decoded from, or ready to encode into, a Feather v1 frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    SetSolidLayer(SolidLayer),
+    RemoveLayer {
+        id: u64,
+    },
+    RequestFrame,
+    Flush,
+    Surface(SurfaceRequest),
+    DirectScanout {
+        width: u32,
+        height: u32,
+        format: u32,
+        planes: Vec<DmabufPlane>,
+    },
+}
+
+/// Errors reported for malformed, unsupported, or incomplete frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    TruncatedHeader {
+        actual: usize,
+    },
+    TruncatedFrame {
+        expected: usize,
+        actual: usize,
+    },
+    FrameTooLarge {
+        actual: usize,
+        maximum: usize,
+    },
+    PayloadTooLarge {
+        actual: usize,
+        maximum: usize,
+    },
+    InvalidMagic,
+    UnsupportedVersion(u8),
+    NonzeroFlags(u16),
+    UnknownMessageType(u8),
+    InvalidPayloadLength {
+        message_type: u8,
+        expected: usize,
+        actual: usize,
+    },
+    EmptySurfaceChunk,
+    SurfaceChunkTooLarge {
+        actual: usize,
+        maximum: usize,
+    },
+    AllocationFailed,
+    UnsupportedPixelFormat(u32),
+    InvalidPlaneCount {
+        actual: usize,
+        maximum: usize,
+    },
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedHeader { actual } => {
+                write!(f, "truncated protocol header: {actual} bytes")
+            }
+            Self::TruncatedFrame { expected, actual } => {
+                write!(
+                    f,
+                    "truncated protocol frame: expected {expected} bytes, got {actual}"
+                )
+            }
+            Self::FrameTooLarge { actual, maximum } => {
+                write!(f, "protocol frame is {actual} bytes; maximum is {maximum}")
+            }
+            Self::PayloadTooLarge { actual, maximum } => {
+                write!(
+                    f,
+                    "protocol payload is {actual} bytes; maximum is {maximum}"
+                )
+            }
+            Self::InvalidMagic => f.write_str("invalid protocol magic"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported protocol version {version}")
+            }
+            Self::NonzeroFlags(flags) => {
+                write!(f, "reserved protocol flags must be zero (got {flags})")
+            }
+            Self::UnknownMessageType(kind) => write!(f, "unknown protocol message type {kind}"),
+            Self::InvalidPayloadLength {
+                message_type,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "message type {message_type} requires {expected} payload bytes, got {actual}"
+            ),
+            Self::EmptySurfaceChunk => f.write_str("surface chunks must not be empty"),
+            Self::SurfaceChunkTooLarge { actual, maximum } => {
+                write!(f, "surface chunk is {actual} bytes; maximum is {maximum}")
+            }
+            Self::AllocationFailed => f.write_str("protocol frame allocation failed"),
+            Self::UnsupportedPixelFormat(format) => {
+                write!(f, "unsupported surface pixel format {format}")
+            }
+            Self::InvalidPlaneCount { actual, maximum } => {
+                write!(f, "DMA-BUF plane count is {actual}; expected 1..={maximum}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// A bounded encoded frame containing exactly one complete request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedFrame {
+    bytes: Vec<u8>,
+}
+
+impl EncodedFrame {
+    /// Return the complete frame bytes suitable for writing to a stream.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Encode one request, reserving only the already-validated frame length.
+pub fn encode(request: Request) -> Result<EncodedFrame, ProtocolError> {
+    let (kind, payload_length) = match &request {
+        Request::SetSolidLayer(_) => (SET_SOLID_LAYER, SET_LAYER_PAYLOAD_LENGTH),
+        Request::RemoveLayer { .. } => (REMOVE_LAYER, REMOVE_LAYER_PAYLOAD_LENGTH),
+        Request::RequestFrame => (REQUEST_FRAME, 0),
+        Request::Flush => (FLUSH, 0),
+        Request::Surface(SurfaceRequest::Begin { .. }) => (BEGIN_SURFACE, 28),
+        Request::Surface(SurfaceRequest::Chunk { bytes, .. }) => {
+            if bytes.is_empty() {
+                return Err(ProtocolError::EmptySurfaceChunk);
+            }
+            if bytes.len() > MAX_CHUNK_LENGTH {
+                return Err(ProtocolError::SurfaceChunkTooLarge {
+                    actual: bytes.len(),
+                    maximum: MAX_CHUNK_LENGTH,
+                });
+            }
+            (SURFACE_CHUNK, 12 + bytes.len())
+        }
+        Request::Surface(SurfaceRequest::Commit { .. }) => (COMMIT_SURFACE, 8),
+        Request::DirectScanout { planes, .. } => {
+            if planes.is_empty() || planes.len() > MAX_DMABUF_PLANES {
+                return Err(ProtocolError::InvalidPlaneCount {
+                    actual: planes.len(),
+                    maximum: MAX_DMABUF_PLANES,
+                });
+            }
+            (
+                DIRECT_SCANOUT,
+                DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + planes.len() * DIRECT_SCANOUT_PLANE_LENGTH,
+            )
+        }
+    };
+    let length = HEADER_LENGTH + payload_length;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| ProtocolError::AllocationFailed)?;
+    bytes.resize(length, 0);
+    bytes[..4].copy_from_slice(&MAGIC);
+    bytes[4] = VERSION;
+    bytes[5] = kind;
+    // Reserved flags at offsets 6..8 remain zero.
+    bytes[8..12].copy_from_slice(&(payload_length as u32).to_le_bytes());
+
+    match request {
+        Request::SetSolidLayer(layer) => {
+            let payload = &mut bytes[HEADER_LENGTH..length];
+            payload[0..8].copy_from_slice(&layer.id.to_le_bytes());
+            payload[8..12].copy_from_slice(&layer.x.to_le_bytes());
+            payload[12..16].copy_from_slice(&layer.y.to_le_bytes());
+            payload[16..20].copy_from_slice(&layer.width.to_le_bytes());
+            payload[20..24].copy_from_slice(&layer.height.to_le_bytes());
+            payload[24..28].copy_from_slice(&layer.color);
+        }
+        Request::RemoveLayer { id } => {
+            bytes[HEADER_LENGTH..length].copy_from_slice(&id.to_le_bytes());
+        }
+        Request::RequestFrame | Request::Flush => {}
+        Request::Surface(SurfaceRequest::Begin {
+            id,
+            format,
+            x,
+            y,
+            width,
+            height,
+        }) => {
+            let payload = &mut bytes[HEADER_LENGTH..];
+            payload[0..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..12].copy_from_slice(&format.to_le_bytes());
+            payload[12..16].copy_from_slice(&x.to_le_bytes());
+            payload[16..20].copy_from_slice(&y.to_le_bytes());
+            payload[20..24].copy_from_slice(&width.to_le_bytes());
+            payload[24..28].copy_from_slice(&height.to_le_bytes());
+        }
+        Request::Surface(SurfaceRequest::Chunk {
+            id,
+            offset,
+            bytes: data,
+        }) => {
+            let payload = &mut bytes[HEADER_LENGTH..];
+            payload[0..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..12].copy_from_slice(&offset.to_le_bytes());
+            payload[12..].copy_from_slice(&data);
+        }
+        Request::Surface(SurfaceRequest::Commit { id }) => {
+            bytes[HEADER_LENGTH..].copy_from_slice(&id.to_le_bytes());
+        }
+        Request::DirectScanout {
+            width,
+            height,
+            format,
+            planes,
+        } => {
+            let payload = &mut bytes[HEADER_LENGTH..];
+            payload[0..4].copy_from_slice(&width.to_le_bytes());
+            payload[4..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..12].copy_from_slice(&format.to_le_bytes());
+            payload[12..16].copy_from_slice(&(planes.len() as u32).to_le_bytes());
+            for (index, plane) in planes.iter().enumerate() {
+                let start =
+                    DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + index * DIRECT_SCANOUT_PLANE_LENGTH;
+                payload[start..start + 4].copy_from_slice(&plane.stride.to_le_bytes());
+                payload[start + 4..start + 8].copy_from_slice(&plane.offset.to_le_bytes());
+                payload[start + 8..start + 16].copy_from_slice(&plane.modifier.to_le_bytes());
+            }
+        }
+    }
+
+    Ok(EncodedFrame { bytes })
+}
+
+/// Validate a standalone 12-byte header and return the complete frame length.
+///
+/// Stream readers should first read exactly [`HEADER_LENGTH`] bytes, call this
+/// function, then read the returned number of remaining bytes before calling
+/// [`decode`]. This checks protocol identity, supported message type, and all
+/// size constraints before the caller reads a payload.
+pub fn frame_length(header: &[u8]) -> Result<usize, ProtocolError> {
+    if header.len() < HEADER_LENGTH {
+        return Err(ProtocolError::TruncatedHeader {
+            actual: header.len(),
+        });
+    }
+    if header.len() > HEADER_LENGTH {
+        return Err(ProtocolError::InvalidPayloadLength {
+            message_type: header[5],
+            expected: HEADER_LENGTH,
+            actual: header.len(),
+        });
+    }
+    let (kind, payload_length) = parse_header(header)?;
+    validate_payload_length(kind, payload_length)?;
+    Ok(HEADER_LENGTH + payload_length)
+}
+
+/// Decode exactly one complete frame. Trailing bytes are rejected, so a caller
+/// must split a stream at the length returned by [`frame_length`].
+pub fn decode(frame: &[u8]) -> Result<Request, ProtocolError> {
+    if frame.len() < HEADER_LENGTH {
+        return Err(ProtocolError::TruncatedHeader {
+            actual: frame.len(),
+        });
+    }
+    if frame.len() > MAX_FRAME_LENGTH {
+        return Err(ProtocolError::FrameTooLarge {
+            actual: frame.len(),
+            maximum: MAX_FRAME_LENGTH,
+        });
+    }
+
+    let (kind, payload_length) = parse_header(&frame[..HEADER_LENGTH])?;
+    validate_payload_length(kind, payload_length)?;
+    let expected_length = HEADER_LENGTH + payload_length;
+    if frame.len() < expected_length {
+        return Err(ProtocolError::TruncatedFrame {
+            expected: expected_length,
+            actual: frame.len(),
+        });
+    }
+    if frame.len() > expected_length {
+        return Err(ProtocolError::InvalidPayloadLength {
+            message_type: kind,
+            expected: payload_length,
+            actual: frame.len() - HEADER_LENGTH,
+        });
+    }
+
+    let payload = &frame[HEADER_LENGTH..];
+    match kind {
+        SET_SOLID_LAYER => Ok(Request::SetSolidLayer(SolidLayer {
+            id: read_u64(&payload[0..8]),
+            x: read_u32(&payload[8..12]),
+            y: read_u32(&payload[12..16]),
+            width: read_u32(&payload[16..20]),
+            height: read_u32(&payload[20..24]),
+            color: [payload[24], payload[25], payload[26], payload[27]],
+        })),
+        REMOVE_LAYER => Ok(Request::RemoveLayer {
+            id: read_u64(&payload[0..8]),
+        }),
+        REQUEST_FRAME => Ok(Request::RequestFrame),
+        FLUSH => Ok(Request::Flush),
+        BEGIN_SURFACE => {
+            let format = read_u32(&payload[8..12]);
+            if format != FORMAT_RGBA8888 {
+                return Err(ProtocolError::UnsupportedPixelFormat(format));
+            }
+            Ok(Request::Surface(SurfaceRequest::Begin {
+                id: read_u64(&payload[0..8]),
+                format,
+                x: read_u32(&payload[12..16]),
+                y: read_u32(&payload[16..20]),
+                width: read_u32(&payload[20..24]),
+                height: read_u32(&payload[24..28]),
+            }))
+        }
+        SURFACE_CHUNK => {
+            let data_length = payload.len() - 12;
+            if data_length == 0 {
+                return Err(ProtocolError::EmptySurfaceChunk);
+            }
+            if data_length > MAX_CHUNK_LENGTH {
+                return Err(ProtocolError::SurfaceChunkTooLarge {
+                    actual: data_length,
+                    maximum: MAX_CHUNK_LENGTH,
+                });
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(data_length)
+                .map_err(|_| ProtocolError::AllocationFailed)?;
+            bytes.extend_from_slice(&payload[12..]);
+            Ok(Request::Surface(SurfaceRequest::Chunk {
+                id: read_u64(&payload[0..8]),
+                offset: read_u32(&payload[8..12]),
+                bytes,
+            }))
+        }
+        COMMIT_SURFACE => Ok(Request::Surface(SurfaceRequest::Commit {
+            id: read_u64(&payload[0..8]),
+        })),
+        DIRECT_SCANOUT => {
+            let plane_count = read_u32(&payload[12..16]) as usize;
+            if plane_count == 0 || plane_count > MAX_DMABUF_PLANES {
+                return Err(ProtocolError::InvalidPlaneCount {
+                    actual: plane_count,
+                    maximum: MAX_DMABUF_PLANES,
+                });
+            }
+            let encoded_plane_count =
+                (payload.len() - DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH) / DIRECT_SCANOUT_PLANE_LENGTH;
+            if plane_count != encoded_plane_count {
+                return Err(ProtocolError::InvalidPayloadLength {
+                    message_type: DIRECT_SCANOUT,
+                    expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH
+                        + plane_count * DIRECT_SCANOUT_PLANE_LENGTH,
+                    actual: payload.len(),
+                });
+            }
+            let mut planes = Vec::new();
+            planes
+                .try_reserve_exact(plane_count)
+                .map_err(|_| ProtocolError::AllocationFailed)?;
+            for index in 0..plane_count {
+                let start =
+                    DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + index * DIRECT_SCANOUT_PLANE_LENGTH;
+                planes.push(DmabufPlane {
+                    stride: read_u32(&payload[start..start + 4]),
+                    offset: read_u32(&payload[start + 4..start + 8]),
+                    modifier: read_u64(&payload[start + 8..start + 16]),
+                });
+            }
+            Ok(Request::DirectScanout {
+                width: read_u32(&payload[0..4]),
+                height: read_u32(&payload[4..8]),
+                format: read_u32(&payload[8..12]),
+                planes,
+            })
+        }
+        _ => unreachable!("message type validated by parse_header"),
+    }
+}
+
+fn parse_header(header: &[u8]) -> Result<(u8, usize), ProtocolError> {
+    if header[..4] != MAGIC {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    if header[4] != VERSION {
+        return Err(ProtocolError::UnsupportedVersion(header[4]));
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    if flags != 0 {
+        return Err(ProtocolError::NonzeroFlags(flags));
+    }
+    let kind = header[5];
+    if !matches!(
+        kind,
+        SET_SOLID_LAYER
+            | REMOVE_LAYER
+            | REQUEST_FRAME
+            | FLUSH
+            | BEGIN_SURFACE
+            | SURFACE_CHUNK
+            | COMMIT_SURFACE
+            | DIRECT_SCANOUT
+    ) {
+        return Err(ProtocolError::UnknownMessageType(kind));
+    }
+    let payload_length =
+        u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if payload_length > MAX_PAYLOAD_LENGTH {
+        return Err(ProtocolError::PayloadTooLarge {
+            actual: payload_length,
+            maximum: MAX_PAYLOAD_LENGTH,
+        });
+    }
+    Ok((kind, payload_length))
+}
+
+fn validate_payload_length(kind: u8, actual: usize) -> Result<(), ProtocolError> {
+    let expected = match kind {
+        SET_SOLID_LAYER => SET_LAYER_PAYLOAD_LENGTH,
+        REMOVE_LAYER => REMOVE_LAYER_PAYLOAD_LENGTH,
+        REQUEST_FRAME | FLUSH => 0,
+        BEGIN_SURFACE => 28,
+        SURFACE_CHUNK if (13..=MAX_CHUNK_LENGTH + 12).contains(&actual) => return Ok(()),
+        SURFACE_CHUNK => {
+            return Err(ProtocolError::InvalidPayloadLength {
+                message_type: kind,
+                expected: 13,
+                actual,
+            })
+        }
+        COMMIT_SURFACE => 8,
+        DIRECT_SCANOUT
+            if (DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + DIRECT_SCANOUT_PLANE_LENGTH
+                ..=DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH
+                    + MAX_DMABUF_PLANES * DIRECT_SCANOUT_PLANE_LENGTH)
+                .contains(&actual)
+                && (actual - DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH)
+                    .is_multiple_of(DIRECT_SCANOUT_PLANE_LENGTH) =>
+        {
+            return Ok(())
+        }
+        DIRECT_SCANOUT => {
+            return Err(ProtocolError::InvalidPayloadLength {
+                message_type: kind,
+                expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + DIRECT_SCANOUT_PLANE_LENGTH,
+                actual,
+            })
+        }
+        _ => unreachable!("message type validated by parse_header"),
+    };
+    if actual != expected {
+        return Err(ProtocolError::InvalidPayloadLength {
+            message_type: kind,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn read_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn read_u64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_each_request_kind() {
+        let requests = [
+            Request::SetSolidLayer(SolidLayer {
+                id: 0x0102_0304_0506_0708,
+                x: 0x1112_1314,
+                y: 0x2122_2324,
+                width: 0x3132_3334,
+                height: 0x4142_4344,
+                color: [0x51, 0x62, 0x73, 0x84],
+            }),
+            Request::RemoveLayer {
+                id: 0x0102_0304_0506_0708,
+            },
+            Request::RequestFrame,
+            Request::Flush,
+            Request::Surface(SurfaceRequest::Begin {
+                id: 1,
+                format: FORMAT_RGBA8888,
+                x: 2,
+                y: 3,
+                width: 4,
+                height: 5,
+            }),
+            Request::Surface(SurfaceRequest::Chunk {
+                id: 1,
+                offset: 0,
+                bytes: vec![1, 2, 3, 4],
+            }),
+            Request::Surface(SurfaceRequest::Commit { id: 1 }),
+            Request::DirectScanout {
+                width: 1920,
+                height: 1080,
+                format: 0x3432_5258,
+                planes: vec![
+                    DmabufPlane {
+                        stride: 7680,
+                        offset: 0,
+                        modifier: 0,
+                    },
+                    DmabufPlane {
+                        stride: 512,
+                        offset: 8_294_400,
+                        modifier: 0x0102_0304_0506_0708,
+                    },
+                ],
+            },
+        ];
+        for request in requests {
+            let encoded = encode(request.clone()).unwrap();
+            assert_eq!(decode(encoded.as_bytes()), Ok(request));
+            assert_eq!(
+                frame_length(&encoded.as_bytes()[..HEADER_LENGTH]),
+                Ok(encoded.as_bytes().len())
+            );
+            assert!(encoded.as_bytes().len() <= MAX_FRAME_LENGTH);
+        }
+    }
+
+    #[test]
+    fn wire_fields_are_explicit_little_endian() {
+        let encoded = encode(Request::SetSolidLayer(SolidLayer {
+            id: 0x0102_0304_0506_0708,
+            x: 0x1112_1314,
+            y: 0x2122_2324,
+            width: 0x3132_3334,
+            height: 0x4142_4344,
+            color: [1, 2, 3, 4],
+        }))
+        .unwrap();
+        assert_eq!(&encoded.as_bytes()[..12], b"FTHR\x01\x01\0\0\x1c\0\0\0");
+        assert_eq!(
+            &encoded.as_bytes()[12..24],
+            &[8, 7, 6, 5, 4, 3, 2, 1, 0x14, 0x13, 0x12, 0x11]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_header_and_payload() {
+        assert_eq!(
+            decode(b"FTHR"),
+            Err(ProtocolError::TruncatedHeader { actual: 4 })
+        );
+        let encoded = encode(Request::RemoveLayer { id: 7 }).unwrap();
+        assert_eq!(
+            decode(&encoded.as_bytes()[..HEADER_LENGTH + 3]),
+            Err(ProtocolError::TruncatedFrame {
+                expected: HEADER_LENGTH + REMOVE_LAYER_PAYLOAD_LENGTH,
+                actual: HEADER_LENGTH + 3,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_header_and_unknown_type() {
+        let mut bytes = encode(Request::Flush).unwrap().as_bytes().to_vec();
+        bytes[0] = b'X';
+        assert_eq!(decode(&bytes), Err(ProtocolError::InvalidMagic));
+        bytes[0..4].copy_from_slice(&MAGIC);
+        bytes[4] = 2;
+        assert_eq!(decode(&bytes), Err(ProtocolError::UnsupportedVersion(2)));
+        bytes[4] = VERSION;
+        bytes[5] = 99;
+        assert_eq!(decode(&bytes), Err(ProtocolError::UnknownMessageType(99)));
+        bytes[5] = FLUSH;
+        bytes[6] = 1;
+        assert_eq!(decode(&bytes), Err(ProtocolError::NonzeroFlags(1)));
+    }
+
+    #[test]
+    fn rejects_invalid_lengths_and_trailing_data() {
+        let mut header = encode(Request::Flush).unwrap().as_bytes().to_vec();
+        header[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            frame_length(&header),
+            Err(ProtocolError::PayloadTooLarge {
+                actual: u32::MAX as usize,
+                maximum: MAX_PAYLOAD_LENGTH,
+            })
+        );
+
+        let mut header = encode(Request::Flush).unwrap().as_bytes().to_vec();
+        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            frame_length(&header),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: FLUSH,
+                expected: 0,
+                actual: 1,
+            })
+        );
+
+        let mut frame = encode(Request::Flush).unwrap().as_bytes().to_vec();
+        frame.push(0);
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: FLUSH,
+                expected: 0,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn surface_chunk_frames_are_bounded_and_round_trip() {
+        let chunk = Request::Surface(SurfaceRequest::Chunk {
+            id: 7,
+            offset: 16_384,
+            bytes: vec![0x5a; MAX_CHUNK_LENGTH],
+        });
+        let encoded = encode(chunk.clone()).unwrap();
+        assert_eq!(encoded.as_bytes().len(), MAX_FRAME_LENGTH);
+        assert_eq!(decode(encoded.as_bytes()), Ok(chunk));
+        assert_eq!(
+            encode(Request::Surface(SurfaceRequest::Chunk {
+                id: 1,
+                offset: 0,
+                bytes: vec![0; MAX_CHUNK_LENGTH + 1],
+            })),
+            Err(ProtocolError::SurfaceChunkTooLarge {
+                actual: MAX_CHUNK_LENGTH + 1,
+                maximum: MAX_CHUNK_LENGTH,
+            })
+        );
+        assert_eq!(
+            encode(Request::Surface(SurfaceRequest::Chunk {
+                id: 1,
+                offset: 0,
+                bytes: Vec::new(),
+            })),
+            Err(ProtocolError::EmptySurfaceChunk)
+        );
+    }
+
+    #[test]
+    fn direct_scanout_plane_count_and_payload_length_are_bounded() {
+        let empty = Request::DirectScanout {
+            width: 1,
+            height: 1,
+            format: 0,
+            planes: Vec::new(),
+        };
+        assert_eq!(
+            encode(empty),
+            Err(ProtocolError::InvalidPlaneCount {
+                actual: 0,
+                maximum: MAX_DMABUF_PLANES,
+            })
+        );
+
+        let mut frame = encode(Request::DirectScanout {
+            width: 4,
+            height: 4,
+            format: 0x3432_5258,
+            planes: vec![DmabufPlane {
+                stride: 16,
+                offset: 0,
+                modifier: 0,
+            }],
+        })
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+        frame[HEADER_LENGTH + 12..HEADER_LENGTH + 16].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: DIRECT_SCANOUT,
+                expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + 2 * DIRECT_SCANOUT_PLANE_LENGTH,
+                actual: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + DIRECT_SCANOUT_PLANE_LENGTH,
+            })
+        );
+
+        frame[HEADER_LENGTH + 12..HEADER_LENGTH + 16]
+            .copy_from_slice(&((MAX_DMABUF_PLANES + 1) as u32).to_le_bytes());
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPlaneCount {
+                actual: MAX_DMABUF_PLANES + 1,
+                maximum: MAX_DMABUF_PLANES,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_empty_chunk_and_bad_surface_lengths() {
+        let mut frame = encode(Request::Surface(SurfaceRequest::Chunk {
+            id: 1,
+            offset: 0,
+            bytes: vec![1],
+        }))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+        frame[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            frame_length(&frame[..HEADER_LENGTH]),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: SURFACE_CHUNK,
+                expected: 13,
+                actual: 12,
+            })
+        );
+
+        let mut header = encode(Request::Surface(SurfaceRequest::Begin {
+            id: 1,
+            format: FORMAT_RGBA8888,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap()
+        .as_bytes()[..HEADER_LENGTH]
+            .to_vec();
+        header[8..12].copy_from_slice(&29u32.to_le_bytes());
+        assert!(matches!(
+            frame_length(&header),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: BEGIN_SURFACE,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_surface_pixel_format() {
+        let mut frame = encode(Request::Surface(SurfaceRequest::Begin {
+            id: 5,
+            format: FORMAT_RGBA8888,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+        frame[HEADER_LENGTH + 8..HEADER_LENGTH + 12].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::UnsupportedPixelFormat(2))
+        );
+    }
+}
