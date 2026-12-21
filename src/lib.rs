@@ -541,18 +541,20 @@ fn paint_region(
         let Some(overlap) = layer.rect.intersection(region) else {
             continue;
         };
+        // Hoist surface lookup outside pixel loops — same for every pixel.
+        let layer_surface = layer
+            .surface
+            .and_then(|handle| surfaces.and_then(|store| store.get(handle)))
+            .filter(|buffer| {
+                buffer.bytes_per_pixel() == 4
+                    && buffer.width() == layer.rect.width
+                    && buffer.height() == layer.rect.height
+            });
         for y in overlap.y..overlap.y + overlap.height {
             let row_start = y as usize * width as usize;
             for x in overlap.x..overlap.x + overlap.width {
                 let index = row_start + x as usize;
-                let source = layer
-                    .surface
-                    .and_then(|handle| surfaces.and_then(|store| store.get(handle)))
-                    .filter(|buffer| {
-                        buffer.bytes_per_pixel() == 4
-                            && buffer.width() == layer.rect.width
-                            && buffer.height() == layer.rect.height
-                    })
+                let source = layer_surface
                     .map(|buffer| {
                         let source_index = ((y - layer.rect.y) as usize * buffer.width() as usize
                             + (x - layer.rect.x) as usize)
