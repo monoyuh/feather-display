@@ -569,15 +569,17 @@ fn paint_region(
                         g: src[1],
                         b: src[2],
                         a: src[3],
-                    }.blend_over(*dst);
+                    }
+                    .blend_over(*dst);
                 }
             }
         } else {
             for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
                 let row_start = y * width as usize;
-                for x in overlap.x as usize..overlap.x as usize + overlap.width as usize {
-                    let index = row_start + x;
-                    pixels[index] = layer.color.blend_over(pixels[index]);
+                let x0 = overlap.x as usize;
+                let x1 = (overlap.x + overlap.width) as usize;
+                for i in x0..x1 {
+                    pixels[row_start + i] = layer.color.blend_over(pixels[row_start + i]);
                 }
             }
         }
@@ -982,48 +984,48 @@ mod tests {
     }
 }
 
-    #[test]
-    fn surface_pixels_render_correctly_after_hoisting() {
-        let config = Config {
-            width: 16,
-            height: 12,
-            refresh_hz: 60,
-            max_damage_rects: 8,
-            max_layers: 4,
-        };
-        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
-        let mut buffers = SurfaceBufferStore::new(4 * 3 * 4, 2);
-        let _handle = buffers.add(4, 3, 4).unwrap();
-        let data = buffers.get_mut(_handle).unwrap().pixels_mut();
-        // Write a red-then-green gradient across the surface.
-        for y in 0..3u32 {
-            for x in 0..4u32 {
-                let i = ((y * 4 + x) as usize) * 4;
-                if (x % 2) == 0 {
-                    data[i..i + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
-                } else {
-                    data[i..i + 4].copy_from_slice(&[0x00, 0xFF, 0x00, 0xFF]);
-                }
+#[test]
+fn surface_pixels_render_correctly_after_hoisting() {
+    let config = Config {
+        width: 16,
+        height: 12,
+        refresh_hz: 60,
+        max_damage_rects: 8,
+        max_layers: 4,
+    };
+    let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+    let mut buffers = SurfaceBufferStore::new(4 * 3 * 4, 2);
+    let _handle = buffers.add(4, 3, 4).unwrap();
+    let data = buffers.get_mut(_handle).unwrap().pixels_mut();
+    // Write a red-then-green gradient across the surface.
+    for y in 0..3u32 {
+        for x in 0..4u32 {
+            let i = ((y * 4 + x) as usize) * 4;
+            if (x % 2) == 0 {
+                data[i..i + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+            } else {
+                data[i..i + 4].copy_from_slice(&[0x00, 0xFF, 0x00, 0xFF]);
             }
         }
-        // Put a layer that references this surface.
-        compositor
-            .replace_layers_with_surfaces(&[PixelLayerSpec::new(
-                1,
-                Rect::new(2, 2, 4, 3),
-                Color::BLACK,
-                Some(_handle),
-            )])
-            .unwrap();
-        let report = compositor.render_with_surfaces(&buffers).unwrap();
-        assert!(report.full_redraw);
-        // Check a few pixels from the surface layer.
-        assert_eq!(compositor.pixel(2, 2), Some(Color::rgb(255, 0, 0))); // x=0 of surface (even)
-        assert_eq!(compositor.pixel(3, 2), Some(Color::rgb(0, 255, 0))); // x=1 of surface (odd)
-        assert_eq!(compositor.pixel(4, 2), Some(Color::rgb(255, 0, 0))); // x=2 (even)
-        assert_eq!(compositor.pixel(5, 2), Some(Color::rgb(0, 255, 0))); // x=3 (odd)
-        assert_eq!(compositor.pixel(2, 3), Some(Color::rgb(255, 0, 0))); // x=0, y=1 (even)
-        // Outside the layer rect should remain background.
-        assert_eq!(compositor.pixel(0, 0), Some(Color::BLACK));
-        assert_eq!(compositor.pixel(10, 10), Some(Color::BLACK));
     }
+    // Put a layer that references this surface.
+    compositor
+        .replace_layers_with_surfaces(&[PixelLayerSpec::new(
+            1,
+            Rect::new(2, 2, 4, 3),
+            Color::BLACK,
+            Some(_handle),
+        )])
+        .unwrap();
+    let report = compositor.render_with_surfaces(&buffers).unwrap();
+    assert!(report.full_redraw);
+    // Check a few pixels from the surface layer.
+    assert_eq!(compositor.pixel(2, 2), Some(Color::rgb(255, 0, 0))); // x=0 of surface (even)
+    assert_eq!(compositor.pixel(3, 2), Some(Color::rgb(0, 255, 0))); // x=1 of surface (odd)
+    assert_eq!(compositor.pixel(4, 2), Some(Color::rgb(255, 0, 0))); // x=2 (even)
+    assert_eq!(compositor.pixel(5, 2), Some(Color::rgb(0, 255, 0))); // x=3 (odd)
+    assert_eq!(compositor.pixel(2, 3), Some(Color::rgb(255, 0, 0))); // x=0, y=1 (even)
+                                                                     // Outside the layer rect should remain background.
+    assert_eq!(compositor.pixel(0, 0), Some(Color::BLACK));
+    assert_eq!(compositor.pixel(10, 10), Some(Color::BLACK));
+}
