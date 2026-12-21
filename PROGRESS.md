@@ -18,4 +18,4 @@ NOTES:
 - Never run the binary or `tests/headless_cli.rs`. Verification = cargo check/clippy/fmt + `cargo test --lib` only.
 - Runtime scanout behavior: unverified-by-design (hardware not executed).
 
-[monitor] 2026-12-21T06:16:00+02:00 P5 DONE: fix 3 failing tests + UNSAFE_AUDIT.md. All checks pass: check+clippy+fmt+test=99. NEXT: protocol decode edge cases, compositor tests.
+[monitor] 2026-12-21T06:16:00+02:00 P6 DONE: error path audit — FD transport correct (no double-close), integer overflow bounded everywhere (payload_length, stride×height, dimensions), memory leaks zero (clear_frame, cleanup_connection, ImportedFramebuffer::Drop all sound). 99 tests passing.
