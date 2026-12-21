@@ -531,16 +531,16 @@ fn paint_region(
                     && buffer.height() == layer.rect.height
             });
         if let Some(buffer) = layer_surface {
-            // Source pointer per row: row_offset varies with y, so compute inside the loop.
+            let src = buffer.pixels(); // hoisted out of per-row/inner loops
             let src_x0 = overlap.x as usize;
             let dx = src_x0 - layer.rect.x as usize;
+            let buf_w = buffer.width() as usize;
             for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
                 let dst_row = y * width as usize;
-                let src_row = ((y - layer.rect.y as usize) * buffer.width() as usize + dx) * 4;
+                let src_row = ((y - layer.rect.y as usize) * buf_w + dx) * 4;
                 for i in 0..overlap.width as usize {
                     let si = src_row + i * 4;
                     let di = dst_row + src_x0 + i;
-                    let src = buffer.pixels();
                     let sp = &src[si..si + 4];
                     let dst = &mut pixels[di];
                     let sa = u16::from(sp[3]);
@@ -559,6 +559,9 @@ fn paint_region(
                     // sa == 0: destination unchanged
                 }
             }
+        } else if layer.color.a == 0 {
+            // Skip fully-transparent solid layer: no visible output.
+            continue;
         } else if layer.color.a == 255 {
             // Fully opaque solid layer: slice fill, no per-pixel calls.
             for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
