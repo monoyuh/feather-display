@@ -457,7 +457,7 @@ impl Drop for ImportedFramebuffer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DirectPlaneLayout {
     stride: u32,
     offset: u32,
@@ -594,21 +594,25 @@ impl KmsOutput {
                 "DMA-BUF plane count is outside the supported range",
             ));
         }
-        let mut layouts = Vec::new();
-        layouts
-            .try_reserve_exact(planes.len())
-            .map_err(|_| KmsError::ResourceLimit)?;
-        for (fd, stride, offset, modifier) in planes {
+        let mut layouts: [DirectPlaneLayout; MAX_FRAMEBUFFER_PLANES] = Default::default();
+        for (index, (fd, stride, offset, modifier)) in planes.iter().enumerate() {
             if fd.as_raw_fd() < 0 {
                 return Err(KmsError::InvalidInput("DMA-BUF fd is invalid"));
             }
-            layouts.push(DirectPlaneLayout {
+            layouts[index] = DirectPlaneLayout {
                 stride: *stride,
                 offset: *offset,
                 modifier: *modifier,
-            });
+            };
         }
-        validate_direct_scanout_layout(width, height, format, &layouts, self.max_output_bytes)?;
+        let valid_layouts = &layouts[..planes.len()];
+        validate_direct_scanout_layout(
+            width,
+            height,
+            format,
+            valid_layouts,
+            self.max_output_bytes,
+        )?;
 
         let fd = self.file.as_raw_fd();
         let resources = get_resources(fd)?;
