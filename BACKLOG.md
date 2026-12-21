@@ -23,3 +23,4 @@
 | [done] | P10 | Opaque solid-layer slice-fill in paint_region — .fill() for a==255, blend_over for semi-transparent (commit 1aa598f)
 | [done] | P11 | Inline alpha blend in surface pixel loop — eliminate per-pixel Color struct + blend_over call (commit 166620d)
 | [done] | P12 | Inline semi-transparent solid layer blend — precompute source-side multiply outside loops, remove unused Color::blend_over (commit 68251f3)
+| [done] | P13 | Scan damage tracker from end to reduce merge iterations (commit 67b31c2)
