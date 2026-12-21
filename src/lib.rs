@@ -270,7 +270,10 @@ impl DamageTracker {
         // First pass: remove any existing rects fully contained by merged (domination).
         let mut i = 0;
         while i < self.rect_count {
-            if merged.contains(self.rects[i]) {
+            let existing = self.rects[i];
+            if existing.contains(merged) {
+                return;
+            } else if merged.contains(existing) {
                 self.remove(i);
             } else {
                 i += 1;
@@ -573,32 +576,38 @@ fn paint_region(
                     && buffer.height() == layer.rect.height
             });
         if let Some(buffer) = layer_surface {
-            let src = buffer.pixels(); // hoisted out of per-row/inner loops
+            let src = buffer.pixels();
             let src_x0 = overlap.x as usize;
             let dx = src_x0 - layer.rect.x as usize;
             let buf_w = buffer.width() as usize;
-            for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
+            let y_end = overlap.y as usize + overlap.height as usize;
+            for y in overlap.y as usize..y_end {
                 let dst_row = y * width as usize;
                 let src_row = ((y - layer.rect.y as usize) * buf_w + dx) * 4;
-                for i in 0..overlap.width as usize {
-                    let si = src_row + i * 4;
-                    let di = dst_row + src_x0 + i;
-                    let sp = &src[si..si + 4];
+                let i_end = src_row + overlap.width as usize * 4;
+                let mut si = src_row;
+                let mut di = dst_row + src_x0;
+                while si < i_end {
                     let dst = &mut pixels[di];
-                    let sa = u16::from(sp[3]);
+                    let sa = src[si + 3];
                     if sa == 255 {
-                        *dst = Color::rgb(sp[0], sp[1], sp[2]);
+                        dst.r = src[si];
+                        dst.g = src[si + 1];
+                        dst.b = src[si + 2];
+                        dst.a = 255;
                     } else if sa > 0 {
-                        let inv = 255 - sa;
-                        dst.r =
-                            ((u16::from(sp[0]) * sa + u16::from(dst.r) * inv + 127) / 255u16) as u8;
-                        dst.g =
-                            ((u16::from(sp[1]) * sa + u16::from(dst.g) * inv + 127) / 255u16) as u8;
-                        dst.b =
-                            ((u16::from(sp[2]) * sa + u16::from(dst.b) * inv + 127) / 255u16) as u8;
+                        let sa16 = u16::from(sa);
+                        let inv16 = 255 - sa16;
+                        dst.r = ((u16::from(src[si]) * sa16 + u16::from(dst.r) * inv16 + 127)
+                            / 255u16) as u8;
+                        dst.g = ((u16::from(src[si + 1]) * sa16 + u16::from(dst.g) * inv16 + 127)
+                            / 255u16) as u8;
+                        dst.b = ((u16::from(src[si + 2]) * sa16 + u16::from(dst.b) * inv16 + 127)
+                            / 255u16) as u8;
                         dst.a = 255;
                     }
-                    // sa == 0: destination unchanged
+                    si += 4;
+                    di += 1;
                 }
             }
         } else if layer.color.a == 0 {
@@ -625,9 +634,12 @@ fn paint_region(
                 let x1 = (overlap.x + overlap.width) as usize;
                 for i in x0..x1 {
                     let px = &mut pixels[row_start + i];
-                    px.r = ((sr + u16::from(px.r) * inv + 127) / 255u16) as u8;
-                    px.g = ((sg + u16::from(px.g) * inv + 127) / 255u16) as u8;
-                    px.b = ((sb + u16::from(px.b) * inv + 127) / 255u16) as u8;
+                    let pr = px.r;
+                    let pg = px.g;
+                    let pb = px.b;
+                    px.r = ((sr + u16::from(pr) * inv + 127) / 255) as u8;
+                    px.g = ((sg + u16::from(pg) * inv + 127) / 255) as u8;
+                    px.b = ((sb + u16::from(pb) * inv + 127) / 255) as u8;
                     px.a = 255;
                 }
             }
@@ -935,6 +947,12 @@ mod tests {
             &compact.rects[..compact.rect_count],
             &[Rect::new(0, 0, 5, 5)]
         );
+
+        let mut covered = DamageTracker::new(Rect::new(0, 0, 20, 20), 8);
+        let outer = Rect::new(2, 2, 8, 8);
+        covered.add(outer);
+        covered.add(Rect::new(4, 4, 2, 2));
+        assert_eq!(&covered.rects[..covered.rect_count], &[outer]);
     }
 
     #[test]
