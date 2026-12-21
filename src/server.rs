@@ -758,13 +758,10 @@ fn apply_request(
     compositor: &mut Compositor,
     surface_buffers: &mut SurfaceBufferStore,
 ) -> u8 {
-    let changes_scene = matches!(
-        &request,
-        Request::SetSolidLayer(_) | Request::RemoveLayer { .. } | Request::Surface(_)
-    );
     let result = match request {
         Request::SetSolidLayer(layer) => {
-            apply_solid_layer(layer, wm, client_layers, surface_buffers)
+            let r = apply_solid_layer(layer, wm, client_layers, surface_buffers);
+            r.and_then(|()| wm.compose(compositor))
         }
         Request::RemoveLayer { id } => {
             if let Some(index) = client_layers.iter().position(|layer| layer.id == id) {
@@ -779,7 +776,7 @@ fn apply_request(
                     surface_buffers.remove(pending.handle);
                 }
             }
-            Ok(())
+            wm.compose(compositor)
         }
         Request::RequestFrame => {
             compositor.request_full_redraw();
@@ -790,7 +787,8 @@ fn apply_request(
             Ok(())
         }
         Request::Surface(surface) => {
-            apply_surface_request(surface, client_layers, wm, surface_buffers)
+            let r = apply_surface_request(surface, client_layers, wm, surface_buffers);
+            r.and_then(|()| wm.compose(compositor))
         }
         Request::DirectScanout { .. } => Err(Error::InvalidConfig(
             "DMA-BUF direct scanout requires descriptor transport",
@@ -798,9 +796,6 @@ fn apply_request(
     };
 
     if result.is_err() {
-        return 1;
-    }
-    if changes_scene && wm.compose(compositor).is_err() {
         return 1;
     }
     0
