@@ -81,5 +81,3 @@ cargo build --release
 ## Elsewhere
 
 [Architecture](ARCHITECTURE.md) · [Memory Budget](BUDGET.md) · [Unsafe Audit](UNSAFE_AUDIT.md) · [Decisions](DECISIONS.md) · [Backlog](BACKLOG.md)
-
-<p align="center"><sub>Feather — light enough to fly.</sub></p>
