@@ -1102,13 +1102,20 @@ fn get_plane_type(fd: i32, plane_id: u32) -> Result<Option<PlaneType>, KmsError>
             continue;
         }
         validate_count(property.count_enum_blobs, MAX_PROPERTY_ENUMS)?;
+        validate_count(property.count_values, MAX_PROPERTY_ENUMS)?;
         let mut enums = try_filled_vec(
             property.count_enum_blobs as usize,
             ModePropertyEnum::default(),
         )?;
+        // The second GETPROPERTY call also copies enum values when
+        // count_values is nonzero; give the kernel storage for both outputs.
+        let values = try_filled_vec(property.count_values as usize, 0u64)?;
         property.enum_blob_ptr = slice_ptr(&enums);
+        property.values_ptr = slice_ptr(&values);
         ioctl_struct(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut property)?;
-        if property.count_enum_blobs as usize > enums.len() {
+        if property.count_enum_blobs as usize > enums.len()
+            || property.count_values as usize > values.len()
+        {
             return Err(KmsError::ResourceLimit);
         }
         enums.truncate(property.count_enum_blobs as usize);
@@ -1635,6 +1642,13 @@ fn get_connector(fd: i32, connector_id: u32) -> Result<ConnectorInfo, KmsError> 
     let mut encoder_ids = vec![0u32; info.count_encoders as usize];
     let mut attempts = 0;
     loop {
+        // GETCONNECTOR copies props and prop values whenever their count
+        // fields are nonzero. This path only needs modes and encoders; leave
+        // count_props zero so the returned count cannot make the kernel write
+        // through a null props pointer on the next call (EFAULT).
+        info.props_ptr = 0;
+        info.prop_values_ptr = 0;
+        info.count_props = 0;
         info.modes_ptr = slice_ptr(&modes);
         info.encoders_ptr = slice_ptr(&encoder_ids);
         info.count_modes = modes.len() as u32;
