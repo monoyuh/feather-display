@@ -13,6 +13,6 @@
 | [done] | P4 | Add per-module READMEs (src/README.md module table) |
 | [done] | P5 | Audit all 83 unsafe blocks — UNSAFE_AUDIT.md, zero UB found |
 | [done] | P5 | Fix failing tests: direct scanout plane_count offset, out-of-bounds layer, limit exhaustion (99 tests all passing) |
-| [ ] | P3 | Add lib tests for protocol decode edge cases (truncated headers, trailing bytes, modifier round-trips) |
-| [ ] | P3 | Add lib tests for compositor damage tracking (clipping, out-of-bounds, limit exhaustion, layer clear) |
-| [ ] | P3 | Add lib tests for backend selection (auto_select error messages, default_socket_path) |
+| [done] | P3 | Add lib tests for protocol decode edge cases (truncated headers, trailing bytes, modifier round-trips, max payload, plane/fd mismatch) |
+| [done] | P3 | Add lib tests for compositor damage tracking (clipping, out-of-bounds, limit exhaustion, layer clear, duplicate IDs) |
+| [done] | P3 | Add lib tests for backend selection (auto_select error messages, default_socket_path, OutputBackend variants) |
