@@ -28,3 +28,4 @@ NOTES:
 [monitor] 2026-12-21T07:16:34+02:00 P8.3 DONE: 0ef9543 non-surface layer index iteration in paint_region; 101 tests; tree clean. AI continuing autonomous hot-path hardening.
 
 [monitor] 2026-12-21T07:48:00+02:00 P10 DONE: 1aa598f opaque solid-layer slice-fill optimization — .fill() for a==255 (no per-pixel calls), keeps blend_over for semi-transparent; 102 tests passing, tree clean.
+[monitor] 2026-12-21T08:04:00+02:00 P13 DONE: 67b31c2 scan damage tracker from end (P13), 089573f docs; 102 tests, tree clean.
