@@ -19,3 +19,4 @@
 | [done] | P7.1 | Eliminate remaining per-frame Vec allocations in client_protocol.rs — vec![0; length], Vec::with_capacity (commit 037c949) |
 | [done] | P8  | Optimize paint_region hot path — slice fills for background, index-based surface iteration, fix render_with_surfaces test call 
 | [done] | P8.3 | Non-surface layer: replace nested x/y loops with single y + x-range index iteration (commit 0ef9543)
+| [done] | P9  | Solid layer partial damage regression test — paint_region index iteration, damage merge, background-fill-before-blend (commit 58c9e81)
