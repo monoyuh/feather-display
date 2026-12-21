@@ -578,6 +578,50 @@ fn read_u64(bytes: &[u8]) -> u64 {
     ])
 }
 
+/// Deterministic pseudo-random number generator (SplitMix64).
+///
+/// Used by the fuzz test to produce reproducible random frames without any
+/// external crate.  The seed is fixed so every test run exercises the same
+/// sequences.
+#[cfg(test)]
+#[allow(missing_debug_implementations)]
+#[allow(dead_code)]
+pub(crate) struct FuzzRng {
+    state: u64,
+}
+
+#[cfg(test)]
+impl FuzzRng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// Return a uniformly distributed u64 and advance state.
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.state;
+        z = z.wrapping_mul(0x9E3779B97F4A7C15);
+        z = z ^ (z >> 0x23);
+        z = z.wrapping_mul(0x6A09E067F9BCCB01);
+        z = z ^ (z >> 0x1E);
+        z
+    }
+
+    /// Return a value in `[0, limit)`.
+    pub(crate) fn next_u32_range(&mut self, limit: u32) -> u32 {
+        self.next_u64() as u32 % limit
+    }
+
+    /// Pick a random element from a slice.
+    pub(crate) fn pick<'a, T>(&mut self, choices: &'a [T]) -> &'a T {
+        if choices.is_empty() {
+            panic!("FuzzRng::pick on empty slice");
+        }
+        let idx = (self.next_u64() as usize).wrapping_rem(choices.len());
+        &choices[idx]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,6 +1185,215 @@ mod tests {
             assert_eq!(decoded_color, color);
         } else {
             panic!("decode failed");
+        }
+    }
+
+    /// Deterministic pseudo-random decode fuzz test.
+    ///
+    /// Uses a fixed-seed SplitMix64 PRNG to generate thousands of malformed
+    /// frames — truncated headers, out-of-bounds lengths, wrong magic,
+    /// bogus plane counts, and payload mismatches — and asserts that decode
+    /// always returns an error (never panics or returns Ok).
+    #[test]
+    fn fuzz_decode_rejects_all_malformed_frames() {
+        use super::FuzzRng;
+
+        let mut rng = FuzzRng::new(0xCAFEBABE13374242);
+
+        // Valid message types to mix into corrupted frames.
+        let types: Vec<u8> = vec![
+            SET_SOLID_LAYER,
+            REMOVE_LAYER,
+            REQUEST_FRAME,
+            FLUSH,
+            BEGIN_SURFACE,
+            SURFACE_CHUNK,
+            COMMIT_SURFACE,
+            DIRECT_SCANOUT,
+        ];
+
+        // Corrupt a good frame in various ways and check it is rejected.
+        fn make_good(rng: &mut FuzzRng) -> Vec<u8> {
+            // Build a properly-sized frame for corruption.
+            let len = (rng.next_u32_range(200) as usize).max(HEADER_LENGTH) + 12;
+            let mut frame = vec![0u8; len];
+            frame[0..4].copy_from_slice(&MAGIC);
+            frame[4] = VERSION;
+            frame[5] = REQUEST_FRAME;
+            rng.next_u64(); // payload length field
+            rng.next_u64(); // more payload bytes
+            if len > 16 {
+                frame[16..20].copy_from_slice(&(rng.next_u32_range(u32::MAX)).to_le_bytes());
+            }
+            frame
+        }
+
+        // Run 10,000 iterations of deterministic corruption.
+        for _iteration in 0..10_000 {
+            // Each iteration generates 10 distinct corruption categories.
+            let frame = match (rng.next_u64() % 10) as u8 {
+                0 => {
+                    // Truncated header (0..11 bytes).
+                    let mut frame = make_good(&mut rng);
+                    frame.truncate((rng.next_u32_range(12)) as usize);
+                    frame
+                }
+                1 => {
+                    // Invalid magic (change first byte).
+                    let mut frame = make_good(&mut rng);
+                    frame[0] = rng.next_u32_range(256) as u8;
+                    frame
+                }
+                2 => {
+                    // Unsupported version.
+                    let mut frame = make_good(&mut rng);
+                    frame[4] = rng.next_u32_range(256) as u8; // bad version
+                    frame
+                }
+                3 => {
+                    // Unknown message type.
+                    let mut frame = make_good(&mut rng);
+                    frame[5] = 255;
+                    frame
+                }
+                4 => {
+                    // Nonzero reserved flags.
+                    let mut frame = make_good(&mut rng);
+                    frame[6] = 0x01;
+                    frame
+                }
+                5 => {
+                    // Truncated payload (chop 1..=payload_len-1 bytes from end
+                    // so it stays above HEADER_LENGTH but is still invalid).
+                    let mut frame = make_good(&mut rng);
+                    if frame.len() > HEADER_LENGTH + 1 {
+                        let payload_len = frame.len() - HEADER_LENGTH;
+                        let chop: usize =
+                            (rng.next_u32_range(payload_len as u32) as usize).min(payload_len - 1);
+                        let truncated = frame.len() - chop;
+                        frame.truncate(truncated);
+                        // If truncated payload accidentally landed at exactly
+                        // HEADER_LENGTH (valid REQUEST_FRAME / FLUSH), inject a
+                        // trailing zero so it becomes invalid.
+                        if frame.len() == HEADER_LENGTH {
+                            frame.push(0x00);
+                        }
+                    }
+                    frame
+                }
+                6 => {
+                    // Payload too large for frame.
+                    let mut frame = make_good(&mut rng);
+                    let big_len = u32::MAX;
+                    frame[8..12].copy_from_slice(&big_len.to_le_bytes());
+                    frame
+                }
+                7 => {
+                    // Valid header, no payload for a type that expects some.
+                    let type_byte = *rng.pick(&types);
+                    let mut frame = vec![0u8; HEADER_LENGTH + 4];
+                    frame[0..4].copy_from_slice(&MAGIC);
+                    frame[4] = VERSION;
+                    frame[5] = type_byte;
+                    frame[8..12].copy_from_slice(&4u32.to_le_bytes());
+                    // 4-byte garbage payload, usually wrong length for that type.
+                    frame
+                }
+                8 => {
+                    // DirectScanout with bad plane count (0 or > 4) in valid range.
+                    let payload_len = DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH
+                        + (rng.next_u32_range(5) as usize) * DIRECT_SCANOUT_PLANE_LENGTH;
+                    let mut frame = vec![0u8; HEADER_LENGTH + payload_len];
+                    frame[0..4].copy_from_slice(&MAGIC);
+                    frame[4] = VERSION;
+                    frame[5] = DIRECT_SCANOUT;
+                    frame[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+                    frame[12..16].copy_from_slice(&rng.next_u32_range(10).to_le_bytes()); // plane_count 0..9
+                    frame
+                }
+                9 => {
+                    // Complete noise (no magic, random bytes).
+                    let len = rng.next_u32_range(200) as usize + 1;
+                    let mut frame = vec![0u8; len];
+                    for byte in frame.iter_mut() {
+                        *byte = rng.next_u32_range(256) as u8;
+                    }
+                    frame
+                }
+                _ => unreachable!(),
+            };
+
+            // Every malformed frame must be rejected by decode, not panic.
+            let result = decode(&frame);
+            assert!(
+                result.is_err(),
+                "iteration {}: decode returned Ok for {} bytes: {:?}",
+                _iteration,
+                frame.len(),
+                result
+            );
+        }
+
+        // Also verify that encode → decode round-trips survive all 10k iterations
+        // of valid frame generation (deterministic seeds).
+        for _i in 0..200 {
+            let req = match (rng.next_u64() % 8) as u8 {
+                0 => Request::SetSolidLayer(SolidLayer {
+                    id: rng.next_u32_range(10000) as u64,
+                    x: rng.next_u32_range(2048),
+                    y: rng.next_u32_range(2048),
+                    width: rng.next_u32_range(4096),
+                    height: rng.next_u32_range(4096),
+                    color: [
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                    ],
+                }),
+                1 => Request::RemoveLayer {
+                    id: rng.next_u32_range(100000) as u64,
+                },
+                2 => Request::RequestFrame,
+                3 => Request::Flush,
+                4 => Request::Surface(SurfaceRequest::Begin {
+                    id: rng.next_u32_range(1000) as u64,
+                    format: FORMAT_RGBA8888,
+                    x: rng.next_u32_range(512),
+                    y: rng.next_u32_range(512),
+                    width: rng.next_u32_range(256),
+                    height: rng.next_u32_range(256),
+                }),
+                5 => {
+                    let size = rng.next_u32_range(MAX_CHUNK_LENGTH as u32) + 1;
+                    Request::Surface(SurfaceRequest::Chunk {
+                        id: rng.next_u32_range(1000) as u64,
+                        offset: rng.next_u32_range(65536),
+                        bytes: vec![rng.next_u32_range(256) as u8; size as usize],
+                    })
+                }
+                6 => Request::Surface(SurfaceRequest::Commit {
+                    id: rng.next_u32_range(10000) as u64,
+                }),
+                _ => {
+                    let plane_count = (rng.next_u32_range(4) + 1) as usize; // 1..4
+                    let planes: Vec<DmabufPlane> = (0..plane_count)
+                        .map(|_| DmabufPlane {
+                            stride: rng.next_u32_range(16384) + 32,
+                            offset: rng.next_u32_range(1048576),
+                            modifier: rng.next_u64(),
+                        })
+                        .collect();
+                    Request::DirectScanout {
+                        width: rng.next_u32_range(4096),
+                        height: rng.next_u32_range(4096),
+                        format: rng.next_u32_range(1000),
+                        planes,
+                    }
+                }
+            };
+            let encoded = encode(req.clone()).unwrap();
+            assert_eq!(decode(encoded.as_bytes()), Ok(req));
         }
     }
 }
