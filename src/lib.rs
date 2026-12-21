@@ -1029,3 +1029,50 @@ fn surface_pixels_render_correctly_after_hoisting() {
     assert_eq!(compositor.pixel(0, 0), Some(Color::BLACK));
     assert_eq!(compositor.pixel(10, 10), Some(Color::BLACK));
 }
+
+// Regression: solid (non-surface) layers paint correctly with partial damage rects.
+// Verifies the index-based inner loop (P8.3) and solid layer path in paint_region.
+#[test]
+fn solid_layer_partial_damage_paints_correctly() {
+    let config = Config {
+        width: 8,
+        height: 8,
+        refresh_hz: 60,
+        max_damage_rects: 4,
+        max_layers: 2,
+    };
+    let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+
+    // Create one solid layer.
+    compositor
+        .upsert_layer(1, Rect::new(0, 0, 4, 4), Color::rgb(255, 0, 0))
+        .unwrap();
+    compositor
+        .upsert_layer(2, Rect::new(4, 4, 2, 2), Color::rgb(0, 255, 0))
+        .unwrap();
+    let report = compositor.render().unwrap();
+    assert!(report.full_redraw);
+    assert_eq!(compositor.pixel(1, 1), Some(Color::rgb(255, 0, 0)));
+    assert_eq!(compositor.pixel(5, 5), Some(Color::rgb(0, 255, 0)));
+
+    // Update layer 1 to a smaller rect inside the old rect (no merge, just shrinks).
+    compositor
+        .upsert_layer(1, Rect::new(1, 1, 2, 2), Color::rgb(0, 0, 255))
+        .unwrap();
+    let report2 = compositor.render().unwrap();
+    assert!(!report2.full_redraw);
+    // Damage should be one merged rect: old (0,0,4,4) ∪ new (1,1,2,2) = (0,0,4,4).
+    assert_eq!(report2.damage.len(), 1);
+    assert_eq!(report2.damage[0], Rect::new(0, 0, 4, 4));
+
+    // After painting: background black fills the rect, then blue layer (1,1,2,2) blends over.
+    // Corners remain black (background), blue pixels are inside the new rect only.
+    assert_eq!(compositor.pixel(0, 0), Some(Color::BLACK));
+    assert_eq!(compositor.pixel(3, 3), Some(Color::BLACK));
+    assert_eq!(compositor.pixel(1, 1), Some(Color::rgb(0, 0, 255)));
+    assert_eq!(compositor.pixel(2, 2), Some(Color::rgb(0, 0, 255)));
+    assert_eq!(compositor.pixel(1, 2), Some(Color::rgb(0, 0, 255)));
+    assert_eq!(compositor.pixel(2, 1), Some(Color::rgb(0, 0, 255)));
+    // Layer 2 outside damage is untouched.
+    assert_eq!(compositor.pixel(5, 5), Some(Color::rgb(0, 255, 0)));
+}

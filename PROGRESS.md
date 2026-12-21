@@ -1,4 +1,5 @@
 # Feather — Progress
+[P9] Add solid layer partial damage regression test — verifies paint_region index iteration with layered layer updates, damage merge semantics, and background-fill-before-blend behavior.
 
 DONE:
 - State files created; `.gitignore` updated; baseline verified clean.
@@ -23,3 +24,5 @@ NOTES:
 [monitor] 2026-12-21T06:37:00+02:00 P7.1 DONE: eliminate per-frame Vec allocations in client_protocol.rs encode/decode — vec![0; length], Vec::with_capacity, -8 lines. 100 tests passing. Next: review compositor/event-loop hot paths for highest-impact safe optimization.
 [monitor] 2026-12-21T06:40:00+02:00 P7.2 DONE: hoist surface lookup out of pixel loops in paint_region — no per-pixel .and_then re-evaluation. 100 tests passing. All backlog [done]. Next: scan event loop for further safe optimizations.
 [monitor] 2026-12-21T07:03:00+02:00 P8 DONE: optimize paint_region hot path — slice .fill() for background rows (replaced nested loops), index-based iteration for surface pixels (replaced src_ptr += 1), fixed render_with_surfaces() call in test and corrected assertion for surface x=0 y=1. 101 tests passing, tree clean. All backlog [done].
+
+[monitor] 2026-12-21T07:16:34+02:00 P8.3 DONE: 0ef9543 non-surface layer index iteration in paint_region; 101 tests; tree clean. AI continuing autonomous hot-path hardening.
