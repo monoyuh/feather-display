@@ -123,6 +123,14 @@ impl Rect {
     fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
+
+    /// True when `self` fully contains `other`, including shared edges.
+    fn contains(self, other: Self) -> bool {
+        u64::from(self.x) <= u64::from(other.x)
+            && other.right() <= self.right()
+            && u64::from(self.y) <= u64::from(other.y)
+            && other.bottom() <= self.bottom()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +232,8 @@ struct Layer {
 struct DamageTracker {
     bounds: Rect,
     limit: usize,
-    rects: Vec<Rect>,
+    rects: [Rect; MAX_DAMAGE_RECTS],
+    rect_count: usize,
     full: bool,
 }
 
@@ -233,9 +242,15 @@ impl DamageTracker {
         Self {
             bounds,
             limit,
-            rects: Vec::with_capacity(limit),
+            rects: [Rect::new(0, 0, 0, 0); MAX_DAMAGE_RECTS],
+            rect_count: 0,
             full: false,
         }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.rect_count -= 1;
+        self.rects[index] = self.rects[self.rect_count];
     }
 
     fn add(&mut self, rect: Rect) {
@@ -246,25 +261,42 @@ impl DamageTracker {
             return;
         };
 
-        let mut index = self.rects.len();
-        while index > 0 {
-            index -= 1;
-            if merged.touches_or_overlaps(self.rects[index]) {
-                merged = merged.union(self.rects.swap_remove(index));
+        // First pass: remove any existing rects fully contained by merged (domination).
+        let mut i = 0;
+        while i < self.rect_count {
+            if merged.contains(self.rects[i]) {
+                self.remove(i);
+            } else {
+                i += 1;
             }
         }
 
-        if self.rects.len() == self.limit {
+        // Second pass: merge with overlapping rects.
+        let mut index = self.rect_count;
+        while index > 0 {
+            index -= 1;
+            let existing = self.rects[index];
+            if merged.touches_or_overlaps(existing) {
+                let union = merged.union(existing);
+                if union.area() <= merged.area().saturating_add(existing.area()) {
+                    merged = union;
+                    self.remove(index);
+                }
+            }
+        }
+
+        if self.rect_count == self.limit {
             self.full = true;
-            self.rects.clear();
+            self.rect_count = 0;
         } else {
-            self.rects.push(merged);
+            self.rects[self.rect_count] = merged;
+            self.rect_count += 1;
         }
     }
 
     fn mark_full(&mut self) {
         self.full = true;
-        self.rects.clear();
+        self.rect_count = 0;
     }
 }
 
@@ -466,15 +498,16 @@ impl Compositor {
         let full_redraw = self.damage.full;
         if full_redraw {
             self.damage.full = false;
-            self.damage.rects.clear();
             self.rendered_damage.clear();
             self.rendered_damage.push(self.damage.bounds);
         } else {
-            if self.damage.rects.is_empty() {
+            if self.damage.rect_count == 0 {
                 return None;
             }
-            std::mem::swap(&mut self.damage.rects, &mut self.rendered_damage);
-            self.damage.rects.clear();
+            self.rendered_damage.clear();
+            self.rendered_damage
+                .extend_from_slice(&self.damage.rects[..self.damage.rect_count]);
+            self.damage.rect_count = 0;
         }
 
         let mut pixels_touched = 0;
@@ -865,6 +898,35 @@ mod tests {
         // so render() returns None (nothing to present).
         let report = compositor.render();
         assert!(report.is_none());
+    }
+
+    #[test]
+    fn rect_contains_includes_matching_boundaries() {
+        let outer = Rect::new(0, 0, 10, 10);
+        assert!(outer.contains(outer));
+        assert!(outer.contains(Rect::new(2, 2, 8, 8)));
+        assert!(!outer.contains(Rect::new(1, 1, 10, 10)));
+    }
+
+    #[test]
+    fn damage_tracker_avoids_expensive_bounding_box_merges() {
+        let mut tracker = DamageTracker::new(Rect::new(0, 0, 20, 20), 8);
+        let horizontal = Rect::new(0, 0, 10, 1);
+        let vertical = Rect::new(9, 0, 1, 10);
+        tracker.add(horizontal);
+        tracker.add(vertical);
+        assert_eq!(
+            &tracker.rects[..tracker.rect_count],
+            &[horizontal, vertical]
+        );
+
+        let mut compact = DamageTracker::new(Rect::new(0, 0, 20, 20), 8);
+        compact.add(Rect::new(0, 0, 4, 4));
+        compact.add(Rect::new(1, 1, 4, 4));
+        assert_eq!(
+            &compact.rects[..compact.rect_count],
+            &[Rect::new(0, 0, 5, 5)]
+        );
     }
 
     #[test]

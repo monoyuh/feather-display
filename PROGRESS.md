@@ -29,3 +29,7 @@ NOTES:
 
 [monitor] 2026-12-21T07:48:00+02:00 P10 DONE: 1aa598f opaque solid-layer slice-fill optimization — .fill() for a==255 (no per-pixel calls), keeps blend_over for semi-transparent; 102 tests passing, tree clean.
 [monitor] 2026-12-21T08:04:00+02:00 P13 DONE: 67b31c2 scan damage tracker from end (P13), 089573f docs; 102 tests, tree clean.
+
+[monitor] 2026-12-21T08:40:00+02:00 P16 DONE: 3f47970 skip fully-transparent layers (a==0) and hoist buffer.pixels() out of pixel loops in paint_region; 102 tests passing, tree clean.
+
+[monitor] 2026-12-21T11:31:00+02:00 P17-P19 DONE: use a fixed-capacity damage array, avoid costly bounding-box merges, reuse preallocated rendered damage storage, and retain the no-pending-damage early return; 104 library tests and strict Clippy pass.

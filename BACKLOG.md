@@ -25,3 +25,8 @@
 | [done] | P12 | Inline semi-transparent solid layer blend — precompute source-side multiply outside loops, remove unused Color::blend_over (commit 68251f3)
 | [done] | P13 | Scan damage tracker from end to reduce merge iterations (commit 67b31c2)
 | [done] | P14 | Bind connection reference in event loop inner loop (commit 929fad3)
+| [done] | P16 | Skip fully-transparent layers and hoist buffer.pixels() out of pixel loops (commit 3f47970)
+| [done] | P17 | DamageTracker::add — replace Vec with fixed-capacity stack array |
+| [done] | P17 | DamageTracker::add — merge overlapping rects only when their bounding box is no larger than separate damage |
+| [done] | P18 | DamageTracker::rendered_damage — reuse pre-allocated Vec across frames |
+| [done] | P19 | Compositor::render_inner — return early when no damage is pending |
