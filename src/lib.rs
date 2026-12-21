@@ -45,26 +45,6 @@ impl Color {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
-
-    fn blend_over(self, destination: Self) -> Self {
-        if self.a == 255 {
-            return Self::rgb(self.r, self.g, self.b);
-        }
-        if self.a == 0 {
-            return destination;
-        }
-
-        let alpha = u16::from(self.a);
-        let inverse = 255 - alpha;
-        let blend = |source: u8, destination: u8| {
-            ((u16::from(source) * alpha + u16::from(destination) * inverse + 127) / 255) as u8
-        };
-        Self::rgb(
-            blend(self.r, destination.r),
-            blend(self.g, destination.g),
-            blend(self.b, destination.b),
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,12 +571,22 @@ fn paint_region(
             }
         } else {
             // Semi-transparent solid layer: blend per pixel.
+            // Precompute source-side terms outside the loops.
+            let sa = u16::from(layer.color.a);
+            let inv = 255u16 - sa;
+            let sr = u16::from(layer.color.r) * sa;
+            let sg = u16::from(layer.color.g) * sa;
+            let sb = u16::from(layer.color.b) * sa;
             for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
                 let row_start = y * width as usize;
                 let x0 = overlap.x as usize;
                 let x1 = (overlap.x + overlap.width) as usize;
                 for i in x0..x1 {
-                    pixels[row_start + i] = layer.color.blend_over(pixels[row_start + i]);
+                    let px = &mut pixels[row_start + i];
+                    px.r = ((sr + u16::from(px.r) * inv + 127) / 255u16) as u8;
+                    px.g = ((sg + u16::from(px.g) * inv + 127) / 255u16) as u8;
+                    px.b = ((sb + u16::from(px.b) * inv + 127) / 255u16) as u8;
+                    px.a = 255;
                 }
             }
         }
