@@ -562,15 +562,23 @@ fn paint_region(
                 for i in 0..overlap.width as usize {
                     let si = src_row + i * 4;
                     let di = dst_row + src_x0 + i;
-                    let src = &buffer.pixels()[si..si + 4];
+                    let src = buffer.pixels();
+                    let sp = &src[si..si + 4];
                     let dst = &mut pixels[di];
-                    *dst = Color {
-                        r: src[0],
-                        g: src[1],
-                        b: src[2],
-                        a: src[3],
+                    let sa = u16::from(sp[3]);
+                    if sa == 255 {
+                        *dst = Color::rgb(sp[0], sp[1], sp[2]);
+                    } else if sa > 0 {
+                        let inv = 255 - sa;
+                        dst.r =
+                            ((u16::from(sp[0]) * sa + u16::from(dst.r) * inv + 127) / 255u16) as u8;
+                        dst.g =
+                            ((u16::from(sp[1]) * sa + u16::from(dst.g) * inv + 127) / 255u16) as u8;
+                        dst.b =
+                            ((u16::from(sp[2]) * sa + u16::from(dst.b) * inv + 127) / 255u16) as u8;
+                        dst.a = 255;
                     }
-                    .blend_over(*dst);
+                    // sa == 0: destination unchanged
                 }
             }
         } else if layer.color.a == 255 {
