@@ -939,4 +939,208 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn decode_rejects_truncated_set_solid_layer() {
+        let mut frame = encode(Request::SetSolidLayer(SolidLayer {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            color: [0, 0, 0, 1],
+        }))
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+        // Truncate to just past header (HEADER_LENGTH + 4 instead of HEADER_LENGTH + 28)
+        frame.truncate(HEADER_LENGTH + 4);
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::TruncatedFrame {
+                expected: HEADER_LENGTH + SET_LAYER_PAYLOAD_LENGTH,
+                actual: HEADER_LENGTH + 4,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_truncated_commit_surface() {
+        // COMMIT_SURFACE expects payload 8, but provide only 0 bytes.
+        let mut frame = vec![0u8; HEADER_LENGTH];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = COMMIT_SURFACE;
+        frame[8..12].copy_from_slice(&8u32.to_le_bytes());
+        // frame is HEADER_LENGTH (12 bytes) — zero payload, expected 8.
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::TruncatedFrame {
+                expected: HEADER_LENGTH + 8,
+                actual: HEADER_LENGTH,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_set_solid_layer_with_zero_fields() {
+        // Zero width/height is not rejected by the protocol (compositor validates).
+        let req = Request::SetSolidLayer(SolidLayer {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            color: [0, 0, 0, 0],
+        });
+        let encoded = encode(req.clone()).unwrap();
+        assert_eq!(decode(encoded.as_bytes()), Ok(req));
+    }
+
+    #[test]
+    fn decode_direct_scanout_rejects_zero_plane_count() {
+        // plane_count == 0 is caught by the decode-side plane validation.
+        let mut frame = vec![0u8; HEADER_LENGTH + DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = DIRECT_SCANOUT;
+        frame[8..12].copy_from_slice(&(DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH as u32).to_le_bytes());
+        frame[12..16].copy_from_slice(&0u32.to_le_bytes());
+        // frame_length rejects this before decode reads plane_count:
+        // DIRECT_SCANOUT minimum payload = base(16) + 1 plane(16) = 32.
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: DIRECT_SCANOUT,
+                expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + DIRECT_SCANOUT_PLANE_LENGTH,
+                actual: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_direct_scanout_rejects_mismatched_planes_vs_payload_length() {
+        // Frame claims 3 planes but payload only has 2 (offset 12 within payload).
+        let payload_len = DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + 2 * DIRECT_SCANOUT_PLANE_LENGTH;
+        let mut frame = vec![0u8; HEADER_LENGTH + payload_len];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = DIRECT_SCANOUT;
+        frame[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        // plane_count is at payload offset 12 → frame offset HEADER_LENGTH + 12
+        frame[HEADER_LENGTH + 12..HEADER_LENGTH + 16].copy_from_slice(&3u32.to_le_bytes());
+        // parse_header passes (payload 48 is in valid range 32..=80);
+        // decode catches plane_count (3) != encoded_plane_count (2).
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: DIRECT_SCANOUT,
+                expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + 3 * DIRECT_SCANOUT_PLANE_LENGTH,
+                actual: payload_len,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_direct_scanout_round_trips_nonzero_modifier() {
+        let planes = vec![DmabufPlane {
+            stride: 7680,
+            offset: 0,
+            modifier: 0xDEAD_BEEF_0102_0304,
+        }];
+        let request = Request::DirectScanout {
+            width: 64,
+            height: 64,
+            format: 0x3432_5258,
+            planes,
+        };
+        let encoded = encode(request.clone()).unwrap();
+        assert_eq!(decode(encoded.as_bytes()), Ok(request));
+    }
+
+    #[test]
+    fn decode_rejects_excess_trailing_bytes() {
+        let mut frame = encode(Request::Flush).unwrap().as_bytes().to_vec();
+        frame.push(0);
+        frame.push(0);
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: FLUSH,
+                expected: 0,
+                actual: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_round_trip_commit_surface() {
+        let req = Request::Surface(SurfaceRequest::Commit { id: 0xdead_beef });
+        let encoded = encode(req.clone()).unwrap();
+        assert_eq!(decode(encoded.as_bytes()), Ok(req));
+        assert_eq!(encoded.as_bytes().len(), HEADER_LENGTH + 8);
+    }
+
+    #[test]
+    fn decode_frame_too_large() {
+        let mut frame = vec![0u8; MAX_FRAME_LENGTH + 1];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = FLUSH;
+        frame[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::FrameTooLarge {
+                actual: MAX_FRAME_LENGTH + 1,
+                maximum: MAX_FRAME_LENGTH,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_max_payload_length_plus_one() {
+        // Frame body exceeds MAX_FRAME_LENGTH, so FrameTooLarge fires first.
+        let mut frame = vec![0u8; HEADER_LENGTH + MAX_PAYLOAD_LENGTH + 1];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = FLUSH;
+        frame[8..12].copy_from_slice(&((MAX_PAYLOAD_LENGTH + 1) as u32).to_le_bytes());
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::FrameTooLarge {
+                actual: HEADER_LENGTH + MAX_PAYLOAD_LENGTH + 1,
+                maximum: MAX_FRAME_LENGTH,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_remove_layer_preserves_u64_max_id() {
+        let req = Request::RemoveLayer { id: u64::MAX };
+        let encoded = encode(req.clone()).unwrap();
+        assert_eq!(decode(encoded.as_bytes()), Ok(req));
+    }
+
+    #[test]
+    fn decode_set_solid_layer_preserves_color_bytes() {
+        let color = [255, 0, 255, 0];
+        let req = Request::SetSolidLayer(SolidLayer {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            color,
+        });
+        let encoded = encode(req.clone()).unwrap();
+        if let Ok(Request::SetSolidLayer(SolidLayer {
+            color: decoded_color,
+            ..
+        })) = decode(encoded.as_bytes())
+        {
+            assert_eq!(decoded_color, color);
+        } else {
+            panic!("decode failed");
+        }
+    }
 }

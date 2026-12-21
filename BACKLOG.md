@@ -11,3 +11,8 @@
 | [done] | P3 | Document KMS/DRM init path in architecture notes — ARCHITECTURE.md with full module map, protocol, event loop, memory budgets |
 | [done] | P4 | Fill BUDGET.md with release binary metrics (679 552 B, 83 unsafe, frame buffer heap analysis) |
 | [done] | P4 | Add per-module READMEs (src/README.md module table) |
+| [done] | P5 | Audit all 83 unsafe blocks — UNSAFE_AUDIT.md, zero UB found |
+| [done] | P5 | Fix failing tests: direct scanout plane_count offset, out-of-bounds layer, limit exhaustion (99 tests all passing) |
+| [ ] | P3 | Add lib tests for protocol decode edge cases (truncated headers, trailing bytes, modifier round-trips) |
+| [ ] | P3 | Add lib tests for compositor damage tracking (clipping, out-of-bounds, limit exhaustion, layer clear) |
+| [ ] | P3 | Add lib tests for backend selection (auto_select error messages, default_socket_path) |

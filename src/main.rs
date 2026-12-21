@@ -475,4 +475,40 @@ mod tests {
         assert!(msg.contains("/dev/fb0"));
         assert!(msg.contains("--serve-headless"));
     }
+
+    /// Verify that default_socket_path produces an expected path format.
+    #[test]
+    fn test_default_socket_path_format() {
+        let path = default_socket_path().unwrap();
+        let path_str = path.to_string_lossy();
+        assert!(path_str.contains("/tmp/feather-"));
+    }
+
+    /// Verify OutputBackend variants construct with expected fields.
+    #[test]
+    fn test_output_backend_all_variants_construct() {
+        let _kms = OutputBackend::Kms {
+            device: PathBuf::from("/dev/dri/card0"),
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+        let _fbdev = OutputBackend::Fbdev {
+            device: PathBuf::from("/dev/fb0"),
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+        let _headless = OutputBackend::Headless {
+            width: 1920,
+            height: 1080,
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+    }
+
+    /// Verify the error message for missing devices is informative.
+    #[test]
+    fn test_auto_select_missing_device_message_includes_both_paths() {
+        let err = OutputBackend::auto_select().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--serve-headless"));
+        assert!(msg.contains("/dev/dri/card0"));
+        assert!(msg.contains("/dev/fb0"));
+    }
 }

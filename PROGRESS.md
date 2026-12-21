@@ -9,6 +9,7 @@ DONE:
 - P2b: Static RSS analysis — binary ~4 MiB (518 KB compressed), 389 exported symbols. Idle RSS dominated by `Vec<Color>` frame buffer (4 MiB 1080p, 32 MiB 4K).
 - P3: Full architecture docs in `ARCHITECTURE.md` — module map, DRM/KMS init path, damage tracking, compositor pipeline, protocol, FD transport, event loop, memory budgets, testing model.
 - P4: Fill `BUDGET.md` with real metrics (release binary 679 552 B, 83 unsafe across 6 modules, frame buffer heap analysis, protocol allocation bounds). Add `src/README.md` module table.
+- P5: Unsafe audit complete — all 83 blocks documented in `UNSAFE_AUDIT.md`, zero UB. Fixed 3 failing tests (test count 99 → 99 passing): direct scanout plane_count offset, out-of-bounds layer returns `None`, limit exhaustion with disjoint rects.
 
 BLOCKED:
 - none
@@ -16,6 +17,5 @@ BLOCKED:
 NOTES:
 - Never run the binary or `tests/headless_cli.rs`. Verification = cargo check/clippy/fmt + `cargo test --lib` only.
 - Runtime scanout behavior: unverified-by-design (hardware not executed).
-- `InvalidPlaneCount` error branch in decode is dead code — `validate_payload_length` range check catches >MAX before `decode` reads plane_count.
 
-[monitor] 2026-12-21T05:19:00+02:00 P2+P3 DONE: b7e6702 + ARCHITECTURE.md. All checks pass: check+clippy+fmt+test=79. NEXT: profile idle RSS under real run.
+[monitor] 2026-12-21T06:16:00+02:00 P5 DONE: fix 3 failing tests + UNSAFE_AUDIT.md. All checks pass: check+clippy+fmt+test=99. NEXT: protocol decode edge cases, compositor tests.

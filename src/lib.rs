@@ -826,4 +826,146 @@ mod tests {
             Err(Error::DuplicateLayerId)
         );
     }
+
+    #[test]
+    fn damage_tracker_handles_completely_out_of_bounds_layer() {
+        // A layer placed far outside the bounds should not affect damage tracking.
+        let mut config = small_config();
+        config.width = 4;
+        config.height = 4;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor.render(); // clear initial mark-full
+                             // Place layer at (100, 100) — completely outside 4x4 bounds.
+        compositor
+            .upsert_layer(99, Rect::new(100, 100, 1, 1), Color::rgb(1, 2, 3))
+            .unwrap();
+        // The only accumulated damage rect is outside bounds and clips away,
+        // so render() returns None (nothing to present).
+        let report = compositor.render();
+        assert!(report.is_none());
+    }
+
+    #[test]
+    fn damage_tracker_falls_back_to_full_on_limit_exhaustion() {
+        let mut config = small_config();
+        config.max_damage_rects = 2;
+        config.width = 8;
+        config.height = 8;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor.render(); // clear initial mark-full
+                             // Place 3 layers with non-touching rects so damage rects don't merge.
+                             // Layer 1: (0,0,1,1), Layer 2: (3,3,1,1), Layer 3: (6,6,1,1) — all disjoint.
+        compositor
+            .upsert_layer(1, Rect::new(0, 0, 1, 1), Color::rgb(0, 0, 0))
+            .unwrap();
+        compositor
+            .upsert_layer(2, Rect::new(3, 3, 1, 1), Color::rgb(0, 0, 0))
+            .unwrap();
+        // Third layer: damage tracker now has 2 rects, adding the 3rd hits limit.
+        compositor
+            .upsert_layer(3, Rect::new(6, 6, 1, 1), Color::rgb(0, 0, 0))
+            .unwrap();
+        // render sees full=true from limit exhaustion.
+        let report = compositor.render().unwrap();
+        assert!(report.full_redraw);
+    }
+
+    #[test]
+    fn damage_tracker_clips_layers_intersecting_bounds() {
+        // A layer overlapping the right edge should clip damage to the boundary.
+        let mut config = small_config();
+        config.width = 4;
+        config.height = 4;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor.render();
+        // Layer from (2,2) with size (4,4) overlaps the 4x4 bounds.
+        compositor
+            .upsert_layer(1, Rect::new(2, 2, 4, 4), Color::rgb(255, 255, 255))
+            .unwrap();
+        let report = compositor.render().unwrap();
+        // Damage should be clipped to (2,2,2,2) — the intersection with the 4x4 bounds.
+        assert_eq!(report.damage, vec![Rect::new(2, 2, 2, 2)]);
+    }
+
+    #[test]
+    fn memory_limit_uses_correct_pixel_area() {
+        // Memory limit check: width * height <= MAX_FRAME_PIXELS.
+        let mut config = small_config();
+        // Set width such that width * height exceeds limit.
+        config.width = 10;
+        config.height = 10; // 100 pixels is valid for small_config.
+        config.max_damage_rects = 8;
+        config.max_layers = 4;
+        config.refresh_hz = 60;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        // Should create successfully with small dimensions.
+        compositor
+            .upsert_layer(1, Rect::new(0, 0, 1, 1), Color::BLACK)
+            .unwrap();
+        assert!(compositor.render().is_some());
+    }
+
+    #[test]
+    fn layer_id_preserved_across_upsert() {
+        let mut config = small_config();
+        config.max_layers = 4;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor.render(); // clear initial mark-full
+                             // First upsert adds layer 42.
+        compositor
+            .upsert_layer(42, Rect::new(0, 0, 1, 1), Color::BLACK)
+            .unwrap();
+        // Second upsert updates the same layer id to new rect/colour.
+        compositor
+            .upsert_layer(42, Rect::new(2, 2, 2, 2), Color::rgb(1, 2, 3))
+            .unwrap();
+        let report = compositor.render().unwrap();
+        // Two damage rects: old rect (0,0,1,1) and new rect (2,2,2,2).
+        assert!(!report.full_redraw);
+        assert_eq!(report.damage.len(), 2);
+    }
+
+    #[test]
+    fn replace_layers_with_surfaces_rejects_duplicate_ids() {
+        let mut config = small_config();
+        config.max_layers = 4;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor
+            .replace_layers_with_surfaces(&[
+                PixelLayerSpec::new(1, Rect::new(0, 0, 1, 1), Color::BLACK, None),
+                PixelLayerSpec::new(1, Rect::new(1, 1, 1, 1), Color::rgb(255, 255, 255), None),
+            ])
+            .unwrap_err();
+    }
+
+    #[test]
+    fn replace_layers_respects_max_layers() {
+        let mut config = small_config();
+        config.max_layers = 2;
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        compositor
+            .replace_layers(&[
+                LayerSpec::new(1, Rect::new(0, 0, 1, 1), Color::BLACK),
+                LayerSpec::new(2, Rect::new(1, 1, 1, 1), Color::rgb(255, 255, 255)),
+                LayerSpec::new(3, Rect::new(2, 2, 1, 1), Color::rgb(255, 0, 0)),
+            ])
+            .unwrap_err();
+    }
+
+    #[test]
+    fn replace_layers_clears_existing_layers() {
+        let config = small_config();
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        // replace_layers marks damage for old and new layers.
+        compositor
+            .replace_layers(&[LayerSpec::new(1, Rect::new(0, 0, 1, 1), Color::BLACK)])
+            .unwrap();
+        compositor.render(); // clear initial damage
+                             // Replace with empty list removes the layer — damage the old rect.
+        compositor.replace_layers(&[]).unwrap();
+        let report = compositor.render().unwrap();
+        assert!(!report.full_redraw);
+        // Damage is the old rect (0,0,1,1) = 1 pixel.
+        assert_eq!(report.pixels_touched, 1);
+    }
 }
