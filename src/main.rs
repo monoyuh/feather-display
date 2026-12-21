@@ -10,6 +10,81 @@ use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+/// Resolved output backend for automatic selection.
+/// Only KMS and FBDEV provide real display output; Headless is testing-only.
+#[derive(Debug, Clone)]
+enum OutputBackend {
+    /// KMS DRM master — best available, takes over a live CRTC.
+    Kms { device: PathBuf, socket: PathBuf },
+    /// FBDEV (fbdev) — legacy framebuffer device.
+    Fbdev { device: PathBuf, socket: PathBuf },
+    /// Headless — bounded compositor that discards every presented frame.
+    Headless {
+        width: u32,
+        height: u32,
+        socket: PathBuf,
+    },
+}
+
+impl OutputBackend {
+    /// Select the best available backend.
+    ///
+    /// Priority: KMS (`/dev/dri/card0`) > FBDEV (`/dev/fb0`) > error
+    /// suggesting `--serve-headless`.  Headless is NOT attempted here;
+    /// it is only available via the explicit `--serve-headless` flag.
+    fn auto_select() -> Result<Self, Box<dyn Error>> {
+        let kms = PathBuf::from("/dev/dri/card0");
+        if kms.exists() {
+            return Ok(Self::Kms {
+                device: kms,
+                socket: default_socket_path()?,
+            });
+        }
+
+        let fb = PathBuf::from("/dev/fb0");
+        if fb.exists() {
+            return Ok(Self::Fbdev {
+                device: fb,
+                socket: default_socket_path()?,
+            });
+        }
+
+        Err(Box::from(format!(
+            "no usable backend: KMS {} and FBDEV {} unavailable (use --serve-headless for testing)",
+            kms.display(),
+            fb.display()
+        )))
+    }
+
+    /// Execute the selected backend.
+    fn execute(self) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Kms { device, socket } => {
+                eprintln!(
+                    "WARNING: KMS takes over a live CRTC and display mode. Feather attempts \
+                     restoration on normal shutdown/Ctrl-C, but does not manage VTs or recover \
+                     from hotplug/forced termination."
+                );
+                serve_kms(&device, &socket)?;
+                Ok(())
+            }
+            Self::Fbdev { device, socket } => {
+                serve(&device, &socket)?;
+                Ok(())
+            }
+            Self::Headless {
+                width,
+                height,
+                socket,
+            } => {
+                eprintln!("WARNING: headless output discards frames and does not drive a display.");
+                serve_headless(width, height, &socket)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("feather: {error}");
@@ -64,8 +139,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err("usage: feather --serve [framebuffer-device] [socket-path]".into());
             }
-            serve(&framebuffer, &socket)?;
-            Ok(())
+            OutputBackend::Fbdev {
+                device: framebuffer,
+                socket,
+            }
+            .execute()
         }
         Some("--serve-headless") => {
             let width = args
@@ -83,8 +161,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             if args.next().is_some() {
                 return Err("usage: feather --serve-headless WIDTH HEIGHT [socket-path]".into());
             }
-            serve_headless(width, height, &socket)?;
-            Ok(())
+            OutputBackend::Headless {
+                width,
+                height,
+                socket,
+            }
+            .execute()
         }
         Some("--serve-input") => {
             let input = PathBuf::from(args.next().ok_or(
@@ -193,10 +275,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("surface accepted");
             Ok(())
         }
-        Some("--help") | None => {
+        None => OutputBackend::auto_select()?.execute(),
+        Some("--help") => {
             println!(
                 "Feather display-server prototype\n\
                  Usage:\n\
+                   feather [options]\n\
                    feather --probe-output [framebuffer-device]\n\
                    feather --serve [framebuffer-device] [socket-path]\n\
                    feather --serve-headless WIDTH HEIGHT [socket-path]\n\
@@ -209,6 +293,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                    feather --client SOCKET remove ID\n\
                    feather --client SOCKET frame|flush\n\
                    feather --headless-demo [positive-frame-count]\n\
+                 --help shows this message and exits.\n\
+                 Bare invocation (no flags) auto-selects KMS > FBDEV; use\n\
+                 --serve-headless for testing when neither is available.\n\
                  --serve writes to fbdev; --serve-kms takes DRM master and changes a live CRTC.\n\
                  --serve-headless runs the bounded compositor but discards every presented frame.\n\
                  --client-session keeps its connection open until quit or EOF; its windows live until disconnect.\n\
@@ -346,4 +433,46 @@ fn print_frame(frame: &feather::FrameReport<'_>) {
         frame.pixels_touched,
         frame.full_redraw
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When neither /dev/dri/card0 nor /dev/fb0 exists, auto_select
+    /// returns an error suggesting --serve-headless.
+    #[test]
+    fn test_auto_select_missing_devices() {
+        let err = OutputBackend::auto_select().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--serve-headless"));
+    }
+
+    /// Verify all OutputBackend variants compile with correct fields.
+    #[test]
+    fn test_output_backend_variants() {
+        let _kms = OutputBackend::Kms {
+            device: PathBuf::from("/dev/dri/card0"),
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+        let _fbdev = OutputBackend::Fbdev {
+            device: PathBuf::from("/dev/fb0"),
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+        let _headless = OutputBackend::Headless {
+            width: 1024,
+            height: 768,
+            socket: PathBuf::from("/tmp/feather.sock"),
+        };
+    }
+
+    /// Verify the error message mentions both device paths.
+    #[test]
+    fn test_auto_select_error_message() {
+        let err = OutputBackend::auto_select().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("/dev/dri/card0"));
+        assert!(msg.contains("/dev/fb0"));
+        assert!(msg.contains("--serve-headless"));
+    }
 }
