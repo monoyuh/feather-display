@@ -628,19 +628,19 @@ fn paint_region(
             let sr = u16::from(layer.color.r) * sa;
             let sg = u16::from(layer.color.g) * sa;
             let sb = u16::from(layer.color.b) * sa;
-            for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
+            let y_end = overlap.y as usize + overlap.height as usize;
+            for y in overlap.y as usize..y_end {
                 let row_start = y * width as usize;
                 let x0 = overlap.x as usize;
                 let x1 = (overlap.x + overlap.width) as usize;
-                for i in x0..x1 {
+                let mut i = x0;
+                while i < x1 {
                     let px = &mut pixels[row_start + i];
-                    let pr = px.r;
-                    let pg = px.g;
-                    let pb = px.b;
-                    px.r = ((sr + u16::from(pr) * inv + 127) / 255) as u8;
-                    px.g = ((sg + u16::from(pg) * inv + 127) / 255) as u8;
-                    px.b = ((sb + u16::from(pb) * inv + 127) / 255) as u8;
+                    px.r = ((sr + u16::from(px.r) * inv + 127) / 255) as u8;
+                    px.g = ((sg + u16::from(px.g) * inv + 127) / 255) as u8;
+                    px.b = ((sb + u16::from(px.b) * inv + 127) / 255) as u8;
                     px.a = 255;
+                    i += 1;
                 }
             }
         }
