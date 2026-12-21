@@ -246,13 +246,11 @@ impl DamageTracker {
             return;
         };
 
-        let mut index = 0;
-        while index < self.rects.len() {
+        let mut index = self.rects.len();
+        while index > 0 {
+            index -= 1;
             if merged.touches_or_overlaps(self.rects[index]) {
                 merged = merged.union(self.rects.swap_remove(index));
-                index = 0;
-            } else {
-                index += 1;
             }
         }
 
