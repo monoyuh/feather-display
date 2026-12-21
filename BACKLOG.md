@@ -30,3 +30,4 @@
 | [done] | P17 | DamageTracker::add — merge overlapping rects only when their bounding box is no larger than separate damage |
 | [done] | P18 | DamageTracker::rendered_damage — reuse pre-allocated Vec across frames |
 | [done] | P19 | Compositor::render_inner — return early when no damage is pending |
+| [done] | P20 | Skip transparent solid layers before damage intersection work |

@@ -552,6 +552,9 @@ fn paint_region(
     }
 
     for layer in layers {
+        if layer.surface.is_none() && layer.color.a == 0 {
+            continue;
+        }
         let Some(overlap) = layer.rect.intersection(region) else {
             continue;
         };
@@ -593,7 +596,6 @@ fn paint_region(
                 }
             }
         } else if layer.color.a == 0 {
-            // Skip fully-transparent solid layer: no visible output.
             continue;
         } else if layer.color.a == 255 {
             // Fully opaque solid layer: slice fill, no per-pixel calls.
