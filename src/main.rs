@@ -441,8 +441,12 @@ mod tests {
 
     /// When neither /dev/dri/card0 nor /dev/fb0 exists, auto_select
     /// returns an error suggesting --serve-headless.
+    /// Skips on systems where hardware is already available.
     #[test]
     fn test_auto_select_missing_devices() {
+        if PathBuf::from("/dev/dri/card0").exists() || PathBuf::from("/dev/fb0").exists() {
+            return;
+        }
         let err = OutputBackend::auto_select().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--serve-headless"));
@@ -467,8 +471,12 @@ mod tests {
     }
 
     /// Verify the error message mentions both device paths.
+    /// Skips on systems where hardware is already available.
     #[test]
     fn test_auto_select_error_message() {
+        if PathBuf::from("/dev/dri/card0").exists() || PathBuf::from("/dev/fb0").exists() {
+            return;
+        }
         let err = OutputBackend::auto_select().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("/dev/dri/card0"));
@@ -477,11 +485,15 @@ mod tests {
     }
 
     /// Verify that default_socket_path produces an expected path format.
+    /// Accepts either /tmp/feather- (no XDG_RUNTIME_DIR) or XDG_RUNTIME_DIR/feather.sock.
     #[test]
     fn test_default_socket_path_format() {
         let path = default_socket_path().unwrap();
         let path_str = path.to_string_lossy();
-        assert!(path_str.contains("/tmp/feather-"));
+        assert!(
+            path_str.contains("/tmp/feather-") || path_str.contains("feather.sock"),
+            "unexpected socket path: {path_str}"
+        );
     }
 
     /// Verify OutputBackend variants construct with expected fields.
@@ -503,8 +515,12 @@ mod tests {
     }
 
     /// Verify the error message for missing devices is informative.
+    /// Skips on systems where hardware is already available.
     #[test]
     fn test_auto_select_missing_device_message_includes_both_paths() {
+        if PathBuf::from("/dev/dri/card0").exists() || PathBuf::from("/dev/fb0").exists() {
+            return;
+        }
         let err = OutputBackend::auto_select().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--serve-headless"));
