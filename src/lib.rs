@@ -19,7 +19,7 @@ mod server;
 pub mod surface_buffers;
 
 pub use fbdev::{FramebufferInfo, FramebufferOutput};
-pub use kms_output::{KmsError, KmsOutput};
+pub use kms_output::{KmsError, KmsOutput, MAX_FRAMEBUFFER_PLANES};
 pub use server::{
     client_request, client_upload, default_socket_path, probe_framebuffer, serve, serve_headless,
     serve_input, serve_kms, serve_kms_input, ClientSession,

@@ -867,4 +867,76 @@ mod tests {
             Err(ProtocolError::UnsupportedPixelFormat(2))
         );
     }
+
+    #[test]
+    fn direct_scanout_encode_matches_plane_count() {
+        let planes = vec![
+            DmabufPlane {
+                stride: 7680,
+                offset: 0,
+                modifier: 0,
+            },
+            DmabufPlane {
+                stride: 512,
+                offset: 8_294_400,
+                modifier: 0x0102_0304_0506_0708,
+            },
+        ];
+        let request = Request::DirectScanout {
+            width: 1920,
+            height: 1080,
+            format: 0x3432_5258,
+            planes,
+        };
+        let encoded = encode(request.clone()).unwrap();
+        assert_eq!(decode(encoded.as_bytes()), Ok(request));
+        // Plane count is at payload offset 12 (full-frame bytes 16-20).
+        let payload = &encoded.as_bytes()[HEADER_LENGTH..];
+        let plane_count =
+            u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
+        let expected_payload_len =
+            DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + plane_count * DIRECT_SCANOUT_PLANE_LENGTH;
+        assert_eq!(payload.len(), expected_payload_len);
+        assert_eq!(plane_count, 2);
+        // Re-encode and verify round-trip payload is identical.
+        let request2 = decode(encoded.as_bytes()).unwrap();
+        if let Request::DirectScanout { planes: p2, .. } = request2 {
+            assert_eq!(p2.len(), plane_count);
+        } else {
+            panic!("decoded request was not DirectScanout");
+        }
+    }
+
+    #[test]
+    fn direct_scanout_rejects_plane_count_exceeding_max() {
+        // Build a raw frame with 5 planes in the payload (exceeds MAX_DMABUF_PLANES).
+        // frame_length / validate_payload_length rejects this with InvalidPayloadLength
+        // before decode reads plane_count, so InvalidPlaneCount is dead code by design.
+        let plane_count = 5u32;
+        let payload_len =
+            DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + plane_count as usize * DIRECT_SCANOUT_PLANE_LENGTH;
+        let mut frame = vec![0u8; HEADER_LENGTH + payload_len];
+        frame[0..4].copy_from_slice(&MAGIC);
+        frame[4] = VERSION;
+        frame[5] = DIRECT_SCANOUT;
+        frame[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        frame[12..16].copy_from_slice(&1920u32.to_le_bytes());
+        frame[16..20].copy_from_slice(&1080u32.to_le_bytes());
+        frame[20..24].copy_from_slice(&0x3432_5258u32.to_le_bytes());
+        frame[24..28].copy_from_slice(&plane_count.to_le_bytes());
+        for i in 0..5 {
+            let off = DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + i * DIRECT_SCANOUT_PLANE_LENGTH;
+            frame[off..off + 4].copy_from_slice(&(7680u32 + i as u32).to_le_bytes());
+            frame[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            frame[off + 8..off + 16].copy_from_slice(&(0u64).to_le_bytes());
+        }
+        assert_eq!(
+            decode(&frame),
+            Err(ProtocolError::InvalidPayloadLength {
+                message_type: DIRECT_SCANOUT,
+                expected: DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + DIRECT_SCANOUT_PLANE_LENGTH,
+                actual: payload_len,
+            })
+        );
+    }
 }

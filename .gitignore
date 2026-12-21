@@ -1,1 +1,5 @@
 /target
+.events.log
+.events.spool
+.events.stamp
+.feather-*.sock

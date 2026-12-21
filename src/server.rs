@@ -8,8 +8,8 @@ use crate::native_fd::{self, FrameReceiver, ReceivedFrame};
 use crate::surface_buffers::{BufferHandle, SurfaceBufferStore};
 use crate::{
     Color, Compositor, Config, Error, FloatingWm, FramePacer, FrameReport, FramebufferInfo,
-    FramebufferOutput, KmsOutput, Rect, WindowId, MAX_FRAME_PIXELS, MAX_LAYERS,
-    MAX_OUTPUT_MEMORY_BYTES, MAX_TOTAL_PIXEL_MEMORY_BYTES, MAX_WINDOWS,
+    FramebufferOutput, KmsOutput, Rect, WindowId, MAX_FRAMEBUFFER_PLANES, MAX_FRAME_PIXELS,
+    MAX_LAYERS, MAX_OUTPUT_MEMORY_BYTES, MAX_TOTAL_PIXEL_MEMORY_BYTES, MAX_WINDOWS,
 };
 use std::fs;
 use std::io::{self, Read, Write};
@@ -574,16 +574,44 @@ impl ClientServer {
                                         if frame.fds.is_empty() || planes.len() != frame.fds.len() {
                                             STATUS_REJECTED
                                         } else {
-                                            let plane_fds: Vec<(BorrowedFd<'_>, u32, u32, u64)> =
-                                                planes
-                                                    .iter()
-                                                    .zip(frame.fds.iter())
-                                                    .map(|(p, fd)| {
-                                                        (fd.as_fd(), p.stride, p.offset, p.modifier)
-                                                    })
-                                                    .collect();
+                                            // Stack-allocated buffer, zero heap allocation.
+                                            let mut plane_fds: [std::mem::MaybeUninit<(
+                                                BorrowedFd<'_>,
+                                                u32,
+                                                u32,
+                                                u64,
+                                            )>;
+                                                MAX_FRAMEBUFFER_PLANES] = const {
+                                                [const { std::mem::MaybeUninit::uninit() }; _]
+                                            };
+                                            for (i, (p, fd)) in
+                                                planes.iter().zip(frame.fds.iter()).enumerate()
+                                            {
+                                                plane_fds[i].write((
+                                                    fd.as_fd(),
+                                                    p.stride,
+                                                    p.offset,
+                                                    p.modifier,
+                                                ));
+                                            }
+                                            // SAFETY: planes.len() == frame.fds.len() <= MAX_FRAMEBUFFER_PLANES
+                                            // and we wrote exactly planes.len() entries above.
+                                            let plane_fds_view: &[(
+                                                BorrowedFd<'_>,
+                                                u32,
+                                                u32,
+                                                u64,
+                                            )] = unsafe {
+                                                core::slice::from_raw_parts(
+                                                    plane_fds.as_ptr().cast(),
+                                                    planes.len(),
+                                                )
+                                            };
                                             match output.try_direct_scanout(
-                                                *width, *height, *format, &plane_fds,
+                                                *width,
+                                                *height,
+                                                *format,
+                                                plane_fds_view,
                                             ) {
                                                 Ok(true) => {
                                                     self.is_direct_scanout_active = true;
