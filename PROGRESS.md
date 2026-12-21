@@ -19,3 +19,4 @@ NOTES:
 - Runtime scanout behavior: unverified-by-design (hardware not executed).
 
 [monitor] 2026-12-21T06:16:00+02:00 P6 DONE: error path audit — FD transport correct (no double-close), integer overflow bounded everywhere (payload_length, stride×height, dimensions), memory leaks zero (clear_frame, cleanup_connection, ImportedFramebuffer::Drop all sound). 99 tests passing.
+[monitor] 2026-12-21T06:32:00+02:00 P7 DONE: sync README.md line counts (client_protocol.rs 1206, server.rs 1391, lib.rs 971, main.rs 514); deterministic fuzz test 100 tests passing. Next: review compositor/event-loop hot paths for highest-impact safe optimization.

@@ -258,11 +258,7 @@ pub fn encode(request: Request) -> Result<EncodedFrame, ProtocolError> {
         }
     };
     let length = HEADER_LENGTH + payload_length;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| ProtocolError::AllocationFailed)?;
-    bytes.resize(length, 0);
+    let mut bytes = vec![0; length];
     bytes[..4].copy_from_slice(&MAGIC);
     bytes[4] = VERSION;
     bytes[5] = kind;
@@ -432,10 +428,7 @@ pub fn decode(frame: &[u8]) -> Result<Request, ProtocolError> {
                     maximum: MAX_CHUNK_LENGTH,
                 });
             }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(data_length)
-                .map_err(|_| ProtocolError::AllocationFailed)?;
+            let mut bytes = Vec::with_capacity(data_length);
             bytes.extend_from_slice(&payload[12..]);
             Ok(Request::Surface(SurfaceRequest::Chunk {
                 id: read_u64(&payload[0..8]),
@@ -464,10 +457,7 @@ pub fn decode(frame: &[u8]) -> Result<Request, ProtocolError> {
                     actual: payload.len(),
                 });
             }
-            let mut planes = Vec::new();
-            planes
-                .try_reserve_exact(plane_count)
-                .map_err(|_| ProtocolError::AllocationFailed)?;
+            let mut planes = Vec::with_capacity(plane_count);
             for index in 0..plane_count {
                 let start =
                     DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + index * DIRECT_SCANOUT_PLANE_LENGTH;

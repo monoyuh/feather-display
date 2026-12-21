@@ -16,3 +16,4 @@
 | [done] | P3 | Add lib tests for protocol decode edge cases (truncated headers, trailing bytes, modifier round-trips, max payload, plane/fd mismatch) |
 | [done] | P3 | Add lib tests for compositor damage tracking (clipping, out-of-bounds, limit exhaustion, layer clear, duplicate IDs) |
 | [done] | P3 | Add lib tests for backend selection (auto_select error messages, default_socket_path, OutputBackend variants) |
+P7 P1 hardening: eliminate remaining per-frame Vec allocations in client_protocol.rs encode (line ~261 Vec::new) and decode (line ~467 Vec::new) using simplest API-compatible approach.
