@@ -32,3 +32,4 @@
 | [done] | P19 | Compositor::render_inner — return early when no damage is pending |
 | [done] | P20 | Skip transparent solid layers before damage intersection work |
 | [done] | P21 | FrameReport — retire rendered damage only when the next change arrives |
+| [done] | P22 | DamageTracker::add — return immediately when existing damage covers the new rectangle |
