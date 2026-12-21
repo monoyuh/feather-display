@@ -21,3 +21,4 @@
 | [done] | P8.3 | Non-surface layer: replace nested x/y loops with single y + x-range index iteration (commit 0ef9543)
 | [done] | P9  | Solid layer partial damage regression test — paint_region index iteration, damage merge, background-fill-before-blend (commit 58c9e81)
 | [done] | P10 | Opaque solid-layer slice-fill in paint_region — .fill() for a==255, blend_over for semi-transparent (commit 1aa598f)
+| [done] | P11 | Inline alpha blend in surface pixel loop — eliminate per-pixel Color struct + blend_over call (commit 166620d)
