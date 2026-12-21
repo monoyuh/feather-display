@@ -530,18 +530,20 @@ fn paint_region(
     surfaces: Option<&SurfaceBufferStore>,
     region: Rect,
 ) {
-    for y in region.y..region.y + region.height {
-        let row_start = y as usize * width as usize;
-        for x in region.x..region.x + region.width {
-            pixels[row_start + x as usize] = background;
-        }
+    // Fill background: use slice fills for full rows where possible.
+    let y0 = region.y as usize;
+    let y1 = (region.y + region.height) as usize;
+    let x0 = region.x as usize;
+    let x1 = (region.x + region.width) as usize;
+    for y in y0..y1 {
+        let row_start = y * width as usize;
+        pixels[row_start + x0..row_start + x1].fill(background);
     }
 
     for layer in layers {
         let Some(overlap) = layer.rect.intersection(region) else {
             continue;
         };
-        // Hoist surface lookup outside pixel loops — same for every pixel.
         let layer_surface = layer
             .surface
             .and_then(|handle| surfaces.and_then(|store| store.get(handle)))
@@ -550,25 +552,33 @@ fn paint_region(
                     && buffer.width() == layer.rect.width
                     && buffer.height() == layer.rect.height
             });
-        for y in overlap.y..overlap.y + overlap.height {
-            let row_start = y as usize * width as usize;
-            for x in overlap.x..overlap.x + overlap.width {
-                let index = row_start + x as usize;
-                let source = layer_surface
-                    .map(|buffer| {
-                        let source_index = ((y - layer.rect.y) as usize * buffer.width() as usize
-                            + (x - layer.rect.x) as usize)
-                            * 4;
-                        let bytes = &buffer.pixels()[source_index..source_index + 4];
-                        Color {
-                            r: bytes[0],
-                            g: bytes[1],
-                            b: bytes[2],
-                            a: bytes[3],
-                        }
-                    })
-                    .unwrap_or(layer.color);
-                pixels[index] = source.blend_over(pixels[index]);
+        if let Some(buffer) = layer_surface {
+            // Source pointer per row: row_offset varies with y, so compute inside the loop.
+            let src_x0 = overlap.x as usize;
+            let dx = src_x0 - layer.rect.x as usize;
+            for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
+                let dst_row = y * width as usize;
+                let src_row = ((y - layer.rect.y as usize) * buffer.width() as usize + dx) * 4;
+                for i in 0..overlap.width as usize {
+                    let si = src_row + i * 4;
+                    let di = dst_row + src_x0 + i;
+                    let src = &buffer.pixels()[si..si + 4];
+                    let dst = &mut pixels[di];
+                    *dst = Color {
+                        r: src[0],
+                        g: src[1],
+                        b: src[2],
+                        a: src[3],
+                    }.blend_over(*dst);
+                }
+            }
+        } else {
+            for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
+                let row_start = y * width as usize;
+                for x in overlap.x as usize..overlap.x as usize + overlap.width as usize {
+                    let index = row_start + x;
+                    pixels[index] = layer.color.blend_over(pixels[index]);
+                }
             }
         }
     }
@@ -971,3 +981,49 @@ mod tests {
         assert_eq!(report.pixels_touched, 1);
     }
 }
+
+    #[test]
+    fn surface_pixels_render_correctly_after_hoisting() {
+        let config = Config {
+            width: 16,
+            height: 12,
+            refresh_hz: 60,
+            max_damage_rects: 8,
+            max_layers: 4,
+        };
+        let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
+        let mut buffers = SurfaceBufferStore::new(4 * 3 * 4, 2);
+        let _handle = buffers.add(4, 3, 4).unwrap();
+        let data = buffers.get_mut(_handle).unwrap().pixels_mut();
+        // Write a red-then-green gradient across the surface.
+        for y in 0..3u32 {
+            for x in 0..4u32 {
+                let i = ((y * 4 + x) as usize) * 4;
+                if (x % 2) == 0 {
+                    data[i..i + 4].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+                } else {
+                    data[i..i + 4].copy_from_slice(&[0x00, 0xFF, 0x00, 0xFF]);
+                }
+            }
+        }
+        // Put a layer that references this surface.
+        compositor
+            .replace_layers_with_surfaces(&[PixelLayerSpec::new(
+                1,
+                Rect::new(2, 2, 4, 3),
+                Color::BLACK,
+                Some(_handle),
+            )])
+            .unwrap();
+        let report = compositor.render_with_surfaces(&buffers).unwrap();
+        assert!(report.full_redraw);
+        // Check a few pixels from the surface layer.
+        assert_eq!(compositor.pixel(2, 2), Some(Color::rgb(255, 0, 0))); // x=0 of surface (even)
+        assert_eq!(compositor.pixel(3, 2), Some(Color::rgb(0, 255, 0))); // x=1 of surface (odd)
+        assert_eq!(compositor.pixel(4, 2), Some(Color::rgb(255, 0, 0))); // x=2 (even)
+        assert_eq!(compositor.pixel(5, 2), Some(Color::rgb(0, 255, 0))); // x=3 (odd)
+        assert_eq!(compositor.pixel(2, 3), Some(Color::rgb(255, 0, 0))); // x=0, y=1 (even)
+        // Outside the layer rect should remain background.
+        assert_eq!(compositor.pixel(0, 0), Some(Color::BLACK));
+        assert_eq!(compositor.pixel(10, 10), Some(Color::BLACK));
+    }
