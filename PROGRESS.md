@@ -35,3 +35,5 @@ NOTES:
 [monitor] 2026-12-21T11:31:00+02:00 P17-P19 DONE: use a fixed-capacity damage array, avoid costly bounding-box merges, reuse preallocated rendered damage storage, and retain the no-pending-damage early return; 104 library tests and strict Clippy pass.
 
 [monitor] 2026-12-21T11:36:00+02:00 P20 DONE: skip transparent solid layers before intersection and surface lookup; cargo fmt/check/clippy and 104 library tests pass.
+
+[monitor] 2026-12-21T11:37:00+02:00 P21 DONE: FrameReport borrows fixed damage storage directly; removed rendered-damage allocation and copy. cargo fmt/check/clippy pass; 104 library tests pass on rerun after one unrelated native_fd FD assertion flake.

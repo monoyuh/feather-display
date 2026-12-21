@@ -235,6 +235,7 @@ struct DamageTracker {
     rects: [Rect; MAX_DAMAGE_RECTS],
     rect_count: usize,
     full: bool,
+    rendered: bool,
 }
 
 impl DamageTracker {
@@ -245,6 +246,7 @@ impl DamageTracker {
             rects: [Rect::new(0, 0, 0, 0); MAX_DAMAGE_RECTS],
             rect_count: 0,
             full: false,
+            rendered: false,
         }
     }
 
@@ -256,6 +258,10 @@ impl DamageTracker {
     fn add(&mut self, rect: Rect) {
         if self.full {
             return;
+        }
+        if self.rendered {
+            self.rect_count = 0;
+            self.rendered = false;
         }
         let Some(mut merged) = rect.clip_to(self.bounds) else {
             return;
@@ -297,6 +303,7 @@ impl DamageTracker {
     fn mark_full(&mut self) {
         self.full = true;
         self.rect_count = 0;
+        self.rendered = false;
     }
 }
 
@@ -307,7 +314,6 @@ pub struct Compositor {
     pixels: Vec<Color>,
     layers: Vec<Layer>,
     damage: DamageTracker,
-    rendered_damage: Vec<Rect>,
     frame_number: u64,
 }
 
@@ -345,7 +351,6 @@ impl Compositor {
             pixels: vec![background; pixel_count as usize],
             layers: Vec::with_capacity(config.max_layers),
             damage,
-            rendered_damage: Vec::with_capacity(config.max_damage_rects),
             frame_number: 0,
         })
     }
@@ -495,23 +500,23 @@ impl Compositor {
     }
 
     fn render_inner(&mut self, surfaces: Option<&SurfaceBufferStore>) -> Option<FrameReport<'_>> {
+        if self.damage.rendered {
+            return None;
+        }
         let full_redraw = self.damage.full;
         if full_redraw {
             self.damage.full = false;
-            self.rendered_damage.clear();
-            self.rendered_damage.push(self.damage.bounds);
+            self.damage.rects[0] = self.damage.bounds;
+            self.damage.rect_count = 1;
         } else {
             if self.damage.rect_count == 0 {
                 return None;
             }
-            self.rendered_damage.clear();
-            self.rendered_damage
-                .extend_from_slice(&self.damage.rects[..self.damage.rect_count]);
-            self.damage.rect_count = 0;
         }
 
+        let damage_count = self.damage.rect_count;
         let mut pixels_touched = 0;
-        for rect in &self.rendered_damage {
+        for rect in &self.damage.rects[..damage_count] {
             pixels_touched += rect.area();
             paint_region(
                 self.config.width,
@@ -523,9 +528,10 @@ impl Compositor {
             );
         }
         self.frame_number = self.frame_number.saturating_add(1);
+        self.damage.rendered = true;
         Some(FrameReport {
             frame_number: self.frame_number,
-            damage: &self.rendered_damage,
+            damage: &self.damage.rects[..damage_count],
             pixels_touched,
             full_redraw,
             pixels: &self.pixels,

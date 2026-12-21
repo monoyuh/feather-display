@@ -28,6 +28,7 @@
 | [done] | P16 | Skip fully-transparent layers and hoist buffer.pixels() out of pixel loops (commit 3f47970)
 | [done] | P17 | DamageTracker::add — replace Vec with fixed-capacity stack array |
 | [done] | P17 | DamageTracker::add — merge overlapping rects only when their bounding box is no larger than separate damage |
-| [done] | P18 | DamageTracker::rendered_damage — reuse pre-allocated Vec across frames |
+| [done] | P18 | FrameReport — borrow fixed damage storage directly without a per-frame copy |
 | [done] | P19 | Compositor::render_inner — return early when no damage is pending |
 | [done] | P20 | Skip transparent solid layers before damage intersection work |
+| [done] | P21 | FrameReport — retire rendered damage only when the next change arrives |
