@@ -13,7 +13,7 @@ use crate::{
 };
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -266,11 +266,33 @@ fn prepare_input(
 
 trait DisplayOutput {
     fn present(&mut self, frame: &FrameReport<'_>) -> io::Result<()>;
+    /// Try direct scanout; `Ok(false)` means compositor fallback is needed.
+    fn try_direct_scanout(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: u32,
+        planes: &[(std::os::fd::BorrowedFd<'_>, u32, u32, u64)],
+    ) -> io::Result<bool>;
+    /// Restore composited scanout after direct scanout ends.
+    fn restore_composited(&mut self) -> io::Result<()>;
 }
 
 impl DisplayOutput for FramebufferOutput {
     fn present(&mut self, frame: &FrameReport<'_>) -> io::Result<()> {
         FramebufferOutput::present(self, frame)
+    }
+    fn try_direct_scanout(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _format: u32,
+        _planes: &[(BorrowedFd<'_>, u32, u32, u64)],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn restore_composited(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -279,12 +301,37 @@ impl DisplayOutput for KmsOutput {
         self.present_rgba8888(frame.pixels)
             .map_err(io::Error::other)
     }
+    fn try_direct_scanout(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: u32,
+        planes: &[(BorrowedFd<'_>, u32, u32, u64)],
+    ) -> io::Result<bool> {
+        self.commit_fullscreen_direct_scanout(width, height, format, planes)
+            .map_err(io::Error::other)
+    }
+    fn restore_composited(&mut self) -> io::Result<()> {
+        self.restore_composited_scanout().map_err(io::Error::other)
+    }
 }
 
 struct HeadlessOutput;
 
 impl DisplayOutput for HeadlessOutput {
     fn present(&mut self, _frame: &FrameReport<'_>) -> io::Result<()> {
+        Ok(())
+    }
+    fn try_direct_scanout(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _format: u32,
+        _planes: &[(BorrowedFd<'_>, u32, u32, u64)],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn restore_composited(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -353,11 +400,24 @@ fn serve_with_output(
         }
         clients.poll_with_timeout(
             WaitTimeout::After(pacer.period()),
+            &mut output,
             &mut wm,
             &mut compositor,
             &mut surface_buffers,
         )?;
-        if let Some(frame) = compositor.render_with_surfaces(&surface_buffers) {
+        if clients.is_direct_scanout_active {
+            // Direct scanout is active; skip composited present this frame.
+            clients.restore_needed = true;
+        } else if clients.restore_needed {
+            // Restore composited scanout before next composited present.
+            if let Err(e) = output.restore_composited() {
+                eprintln!("WARN: restore failed: {}", e);
+            }
+            clients.restore_needed = false;
+            if let Some(frame) = compositor.render_with_surfaces(&surface_buffers) {
+                output.present(&frame)?;
+            }
+        } else if let Some(frame) = compositor.render_with_surfaces(&surface_buffers) {
             output.present(&frame)?;
         }
         let _timing = pacer.wait_for_next_frame();
@@ -404,6 +464,10 @@ struct ClientServer {
     events: [Event; MAX_EPOLL_EVENTS],
     next_client_token: u64,
     connections: Vec<ClientConnection>,
+    /// Whether a direct scanout was successfully committed last frame.
+    is_direct_scanout_active: bool,
+    /// True if we need to restore composited scanout before next present.
+    restore_needed: bool,
 }
 
 impl ClientServer {
@@ -426,22 +490,32 @@ impl ClientServer {
             events: [Event::default(); MAX_EPOLL_EVENTS],
             next_client_token: FIRST_CLIENT_TOKEN,
             connections: Vec::with_capacity(MAX_CLIENTS),
+            is_direct_scanout_active: false,
+            restore_needed: false,
         })
     }
 
     #[cfg(test)]
     fn poll(
         &mut self,
+        output: &mut impl DisplayOutput,
         wm: &mut FloatingWm,
         compositor: &mut Compositor,
         surface_buffers: &mut SurfaceBufferStore,
     ) -> io::Result<()> {
-        self.poll_with_timeout(WaitTimeout::NonBlocking, wm, compositor, surface_buffers)
+        self.poll_with_timeout(
+            WaitTimeout::NonBlocking,
+            output,
+            wm,
+            compositor,
+            surface_buffers,
+        )
     }
 
     fn poll_with_timeout(
         &mut self,
         mut timeout: WaitTimeout,
+        output: &mut impl DisplayOutput,
         wm: &mut FloatingWm,
         compositor: &mut Compositor,
         surface_buffers: &mut SurfaceBufferStore,
@@ -489,7 +563,64 @@ impl ClientServer {
                                     surface_buffers,
                                 )
                             } else {
-                                STATUS_REJECTED
+                                // FD transport: route DirectScanout to direct scanout path
+                                match &request {
+                                    Request::DirectScanout {
+                                        width,
+                                        height,
+                                        format,
+                                        planes,
+                                    } => {
+                                        if frame.fds.is_empty() || planes.len() != frame.fds.len() {
+                                            STATUS_REJECTED
+                                        } else {
+                                            let plane_fds: Vec<(BorrowedFd<'_>, u32, u32, u64)> =
+                                                planes
+                                                    .iter()
+                                                    .zip(frame.fds.iter())
+                                                    .map(|(p, fd)| {
+                                                        (fd.as_fd(), p.stride, p.offset, p.modifier)
+                                                    })
+                                                    .collect();
+                                            match output.try_direct_scanout(
+                                                *width, *height, *format, &plane_fds,
+                                            ) {
+                                                Ok(true) => {
+                                                    self.is_direct_scanout_active = true;
+                                                    self.restore_needed = false;
+                                                    0
+                                                }
+                                                Ok(false) => {
+                                                    if self.is_direct_scanout_active
+                                                        && self.restore_needed
+                                                    {
+                                                        if let Err(e) = output.restore_composited()
+                                                        {
+                                                            eprintln!(
+                                                                "WARN: restore failed: {}",
+                                                                e
+                                                            );
+                                                        }
+                                                    }
+                                                    self.is_direct_scanout_active = false;
+                                                    self.restore_needed = false;
+                                                    STATUS_REJECTED
+                                                }
+                                                Err(_) => {
+                                                    if self.is_direct_scanout_active
+                                                        && self.restore_needed
+                                                    {
+                                                        let _ = output.restore_composited();
+                                                    }
+                                                    self.is_direct_scanout_active = false;
+                                                    self.restore_needed = false;
+                                                    STATUS_REJECTED
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => STATUS_REJECTED,
+                                }
                             };
                             if let Err(error) = self.connections[connection_index].reply(status) {
                                 if error.kind() != io::ErrorKind::WouldBlock
@@ -945,6 +1076,7 @@ mod tests {
         let mut compositor = Compositor::new(config, Color::BLACK).unwrap();
         server
             .poll(
+                &mut HeadlessOutput,
                 &mut wm,
                 &mut compositor,
                 &mut SurfaceBufferStore::new(1024, MAX_WINDOWS),
@@ -1020,7 +1152,9 @@ mod tests {
         let mut submit = |request| {
             let encoded = client_protocol::encode(request).unwrap();
             native_fd::send_with_fds(&client, encoded.as_bytes(), &[]).unwrap();
-            server.poll(&mut wm, &mut compositor, &mut buffers).unwrap();
+            server
+                .poll(&mut HeadlessOutput, &mut wm, &mut compositor, &mut buffers)
+                .unwrap();
             let mut status = [1u8];
             client.read_exact(&mut status).unwrap();
             status[0]
@@ -1071,7 +1205,9 @@ mod tests {
         assert_eq!(rendered_pixel, Color::rgb(210, 40, 70));
 
         drop(client);
-        server.poll(&mut wm, &mut compositor, &mut buffers).unwrap();
+        server
+            .poll(&mut HeadlessOutput, &mut wm, &mut compositor, &mut buffers)
+            .unwrap();
         assert!(wm.windows().is_empty());
         assert_eq!(buffers.used_bytes(), 0);
         drop(server);
@@ -1115,13 +1251,17 @@ mod tests {
             ready_tx.send(()).unwrap();
 
             loop {
-                server.poll(&mut wm, &mut compositor, &mut buffers).unwrap();
+                server
+                    .poll(&mut HeadlessOutput, &mut wm, &mut compositor, &mut buffers)
+                    .unwrap();
                 if let Some(frame) = compositor.render_with_surfaces(&buffers) {
                     latest_frame.copy_from_slice(frame.pixels);
                 }
                 match command_rx.recv_timeout(Duration::from_millis(1)) {
                     Ok(Command::Inspect(reply)) => {
-                        server.poll(&mut wm, &mut compositor, &mut buffers).unwrap();
+                        server
+                            .poll(&mut HeadlessOutput, &mut wm, &mut compositor, &mut buffers)
+                            .unwrap();
                         if let Some(frame) = compositor.render_with_surfaces(&buffers) {
                             latest_frame.copy_from_slice(frame.pixels);
                         }
