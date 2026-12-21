@@ -18,3 +18,4 @@
 | [done] | P3 | Add lib tests for backend selection (auto_select error messages, default_socket_path, OutputBackend variants) |
 | [done] | P7.1 | Eliminate remaining per-frame Vec allocations in client_protocol.rs — vec![0; length], Vec::with_capacity (commit 037c949) |
 | [done] | P8  | Optimize paint_region hot path — slice fills for background, index-based surface iteration, fix render_with_surfaces test call 
+| [done] | P8.3 | Non-surface layer: replace nested x/y loops with single y + x-range index iteration (commit 0ef9543)
