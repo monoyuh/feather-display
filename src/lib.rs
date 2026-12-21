@@ -573,7 +573,16 @@ fn paint_region(
                     .blend_over(*dst);
                 }
             }
+        } else if layer.color.a == 255 {
+            // Fully opaque solid layer: slice fill, no per-pixel calls.
+            for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
+                let row_start = y * width as usize;
+                let x0 = overlap.x as usize;
+                let x1 = (overlap.x + overlap.width) as usize;
+                pixels[row_start + x0..row_start + x1].fill(layer.color);
+            }
         } else {
+            // Semi-transparent solid layer: blend per pixel.
             for y in overlap.y as usize..overlap.y as usize + overlap.height as usize {
                 let row_start = y * width as usize;
                 let x0 = overlap.x as usize;
