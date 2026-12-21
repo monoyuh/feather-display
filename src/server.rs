@@ -543,9 +543,10 @@ impl ClientServer {
                 else {
                     continue;
                 };
+                let conn = &mut self.connections[connection_index];
                 let mut closed = false;
                 for _ in 0..MAX_REQUESTS_PER_CLIENT_PER_FRAME {
-                    match self.connections[connection_index].receive_frame() {
+                    match conn.receive_frame() {
                         Ok(Some(frame)) => {
                             let request = match client_protocol::decode(&frame.payload) {
                                 Ok(request) => request,
@@ -557,7 +558,7 @@ impl ClientServer {
                             let status = if frame.fds.is_empty() {
                                 apply_request(
                                     request,
-                                    &mut self.connections[connection_index].layers,
+                                    &mut conn.layers,
                                     wm,
                                     compositor,
                                     surface_buffers,
@@ -650,7 +651,7 @@ impl ClientServer {
                                     _ => STATUS_REJECTED,
                                 }
                             };
-                            if let Err(error) = self.connections[connection_index].reply(status) {
+                            if let Err(error) = conn.reply(status) {
                                 if error.kind() != io::ErrorKind::WouldBlock
                                     && error.kind() != io::ErrorKind::BrokenPipe
                                 {
