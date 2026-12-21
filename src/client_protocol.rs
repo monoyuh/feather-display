@@ -332,6 +332,126 @@ pub fn encode(request: Request) -> Result<EncodedFrame, ProtocolError> {
     Ok(EncodedFrame { bytes })
 }
 
+/// Encode one request directly into the caller-provided buffer.
+///
+/// Unlike [`encode`], this function does not allocate; it writes the frame
+/// bytes into `buf` and returns the number of bytes written. The buffer must
+/// be at least [`HEADER_LENGTH`] bytes long and have sufficient capacity for
+/// the payload. On success the caller may read exactly the returned byte
+/// count from `buf[0..n]`.
+///
+/// Errors are returned when the request cannot be represented (empty chunk,
+/// payload too large, invalid plane count) or when `buf` is too small.
+pub fn encode_into(buf: &mut [u8], request: &Request) -> Result<usize, ProtocolError> {
+    let (kind, payload_length) = match &request {
+        Request::SetSolidLayer(_) => (SET_SOLID_LAYER, SET_LAYER_PAYLOAD_LENGTH),
+        Request::RemoveLayer { .. } => (REMOVE_LAYER, REMOVE_LAYER_PAYLOAD_LENGTH),
+        Request::RequestFrame => (REQUEST_FRAME, 0),
+        Request::Flush => (FLUSH, 0),
+        Request::Surface(SurfaceRequest::Begin { .. }) => (BEGIN_SURFACE, 28),
+        Request::Surface(SurfaceRequest::Chunk { bytes, .. }) => {
+            if bytes.is_empty() {
+                return Err(ProtocolError::EmptySurfaceChunk);
+            }
+            if bytes.len() > MAX_CHUNK_LENGTH {
+                return Err(ProtocolError::SurfaceChunkTooLarge {
+                    actual: bytes.len(),
+                    maximum: MAX_CHUNK_LENGTH,
+                });
+            }
+            (SURFACE_CHUNK, 12 + bytes.len())
+        }
+        Request::Surface(SurfaceRequest::Commit { .. }) => (COMMIT_SURFACE, 8),
+        Request::DirectScanout { planes, .. } => {
+            if planes.is_empty() || planes.len() > MAX_DMABUF_PLANES {
+                return Err(ProtocolError::InvalidPlaneCount {
+                    actual: planes.len(),
+                    maximum: MAX_DMABUF_PLANES,
+                });
+            }
+            (
+                DIRECT_SCANOUT,
+                DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + planes.len() * DIRECT_SCANOUT_PLANE_LENGTH,
+            )
+        }
+    };
+    let length = HEADER_LENGTH + payload_length;
+    if buf.len() < length {
+        return Err(ProtocolError::AllocationFailed);
+    }
+
+    buf[..4].copy_from_slice(&MAGIC);
+    buf[4] = VERSION;
+    buf[5] = kind;
+    buf[8..12].copy_from_slice(&(payload_length as u32).to_le_bytes());
+
+    match request {
+        Request::SetSolidLayer(layer) => {
+            let payload = &mut buf[HEADER_LENGTH..length];
+            payload[0..8].copy_from_slice(&layer.id.to_le_bytes());
+            payload[8..12].copy_from_slice(&layer.x.to_le_bytes());
+            payload[12..16].copy_from_slice(&layer.y.to_le_bytes());
+            payload[16..20].copy_from_slice(&layer.width.to_le_bytes());
+            payload[20..24].copy_from_slice(&layer.height.to_le_bytes());
+            payload[24..28].copy_from_slice(&layer.color);
+        }
+        Request::RemoveLayer { id } => {
+            buf[HEADER_LENGTH..length].copy_from_slice(&id.to_le_bytes());
+        }
+        Request::RequestFrame | Request::Flush => {}
+        Request::Surface(SurfaceRequest::Begin {
+            id,
+            format,
+            x,
+            y,
+            width,
+            height,
+        }) => {
+            let payload = &mut buf[HEADER_LENGTH..length];
+            payload[0..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..12].copy_from_slice(&format.to_le_bytes());
+            payload[12..16].copy_from_slice(&x.to_le_bytes());
+            payload[16..20].copy_from_slice(&y.to_le_bytes());
+            payload[20..24].copy_from_slice(&width.to_le_bytes());
+            payload[24..28].copy_from_slice(&height.to_le_bytes());
+        }
+        Request::Surface(SurfaceRequest::Chunk {
+            id,
+            offset,
+            bytes: data,
+        }) => {
+            let payload = &mut buf[HEADER_LENGTH..length];
+            payload[0..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..12].copy_from_slice(&offset.to_le_bytes());
+            payload[12..].copy_from_slice(data);
+        }
+        Request::Surface(SurfaceRequest::Commit { id }) => {
+            buf[HEADER_LENGTH..length].copy_from_slice(&id.to_le_bytes());
+        }
+        Request::DirectScanout {
+            width,
+            height,
+            format,
+            planes,
+        } => {
+            let payload = &mut buf[HEADER_LENGTH..length];
+            payload[0..4].copy_from_slice(&width.to_le_bytes());
+            payload[4..8].copy_from_slice(&height.to_le_bytes());
+            payload[8..12].copy_from_slice(&format.to_le_bytes());
+            payload[12..16].copy_from_slice(&(planes.len() as u32).to_le_bytes());
+            for (index, plane) in planes.iter().enumerate() {
+                let start =
+                    DIRECT_SCANOUT_BASE_PAYLOAD_LENGTH + index * DIRECT_SCANOUT_PLANE_LENGTH;
+                payload[start..start + 4].copy_from_slice(&plane.stride.to_le_bytes());
+                payload[start + 4..start + 8].copy_from_slice(&plane.offset.to_le_bytes());
+                payload[start + 8..start + 16].copy_from_slice(&plane.modifier.to_le_bytes());
+            }
+        }
+    }
+
+    Ok(length)
+}
+
 /// Validate a standalone 12-byte header and return the complete frame length.
 ///
 /// Stream readers should first read exactly [`HEADER_LENGTH`] bytes, call this
@@ -1385,5 +1505,257 @@ mod tests {
             let encoded = encode(req.clone()).unwrap();
             assert_eq!(decode(encoded.as_bytes()), Ok(req));
         }
+    }
+}
+
+#[cfg(test)]
+mod encode_into_tests {
+    use super::*;
+
+    #[test]
+    fn encode_into_set_solid_layer() {
+        let req = Request::SetSolidLayer(SolidLayer {
+            id: 1,
+            x: 100,
+            y: 200,
+            width: 640,
+            height: 480,
+            color: [255u8, 128, 0, 255],
+        });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + SET_LAYER_PAYLOAD_LENGTH);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_flush_no_alloc() {
+        let req = Request::Flush;
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_request_frame() {
+        let req = Request::RequestFrame;
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_surface_begin() {
+        let req = Request::Surface(SurfaceRequest::Begin {
+            id: 42,
+            format: FORMAT_RGBA8888,
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+        });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + 28);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_surface_commit() {
+        let req = Request::Surface(SurfaceRequest::Commit { id: 99 });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + 8);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_remove_layer() {
+        let req = Request::RemoveLayer { id: 7 };
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + 8);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_direct_scanout() {
+        let planes = vec![
+            DmabufPlane {
+                stride: 1920,
+                offset: 0,
+                modifier: 1,
+            },
+            DmabufPlane {
+                stride: 1920,
+                offset: 3840,
+                modifier: 1,
+            },
+        ];
+        let req = Request::DirectScanout {
+            width: 1920,
+            height: 1080,
+            format: FORMAT_RGBA8888,
+            planes,
+        };
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + 16 + 2 * DIRECT_SCANOUT_PLANE_LENGTH);
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_buf_too_small() {
+        let req = Request::SetSolidLayer(SolidLayer {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            color: [0u8; 4],
+        });
+        let mut buf = [0u8; 4];
+        let err = encode_into(&mut buf, &req);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn encode_into_empty_chunk_rejected() {
+        let req = Request::Surface(SurfaceRequest::Chunk {
+            id: 1,
+            offset: 0,
+            bytes: vec![],
+        });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        assert!(encode_into(&mut buf, &req).is_err());
+    }
+
+    #[test]
+    fn encode_into_chunk_too_large() {
+        let data = vec![0u8; MAX_CHUNK_LENGTH + 1];
+        let req = Request::Surface(SurfaceRequest::Chunk {
+            id: 1,
+            offset: 0,
+            bytes: data,
+        });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        assert!(encode_into(&mut buf, &req).is_err());
+    }
+
+    #[test]
+    fn encode_into_chunk_round_trip() {
+        let data = vec![42u8; 512];
+        let req = Request::Surface(SurfaceRequest::Chunk {
+            id: 5,
+            offset: 100,
+            bytes: data.clone(),
+        });
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        let n = encode_into(&mut buf, &req).unwrap();
+        assert_eq!(n, HEADER_LENGTH + 12 + data.len());
+        assert_eq!(decode(&buf[..n]), Ok(req));
+    }
+
+    #[test]
+    fn encode_into_empty_plane_count_rejected() {
+        let req = Request::DirectScanout {
+            width: 800,
+            height: 600,
+            format: FORMAT_RGBA8888,
+            planes: vec![],
+        };
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        assert!(encode_into(&mut buf, &req).is_err());
+    }
+
+    #[test]
+    fn encode_into_plane_count_exceeds_max() {
+        let planes = vec![
+            DmabufPlane {
+                stride: 800,
+                offset: 0,
+                modifier: 0,
+            };
+            MAX_DMABUF_PLANES + 1
+        ];
+        let req = Request::DirectScanout {
+            width: 800,
+            height: 600,
+            format: FORMAT_RGBA8888,
+            planes,
+        };
+        let mut buf = [0u8; MAX_FRAME_LENGTH];
+        assert!(encode_into(&mut buf, &req).is_err());
+    }
+
+    #[test]
+    fn encode_into_preserves_all_request_types() {
+        let mut rng = FuzzRng::new(42);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let variant = rng.next_u32_range(8);
+            let req = match variant {
+                0 => Request::SetSolidLayer(SolidLayer {
+                    id: rng.next_u32_range(1000) as u64,
+                    x: rng.next_u32_range(4096),
+                    y: rng.next_u32_range(4096),
+                    width: rng.next_u32_range(2048),
+                    height: rng.next_u32_range(2048),
+                    color: [
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                        rng.next_u32_range(256) as u8,
+                    ],
+                }),
+                1 => Request::RemoveLayer {
+                    id: rng.next_u32_range(1000) as u64,
+                },
+                2 => Request::RequestFrame,
+                3 => Request::Flush,
+                4 => Request::Surface(SurfaceRequest::Begin {
+                    id: rng.next_u32_range(1000) as u64,
+                    format: FORMAT_RGBA8888,
+                    x: rng.next_u32_range(4096),
+                    y: rng.next_u32_range(4096),
+                    width: rng.next_u32_range(2048),
+                    height: rng.next_u32_range(2048),
+                }),
+                5 => {
+                    let size = rng.next_u32_range(16383) + 1;
+                    Request::Surface(SurfaceRequest::Chunk {
+                        id: rng.next_u32_range(1000) as u64,
+                        offset: rng.next_u32_range(65536),
+                        bytes: vec![rng.next_u32_range(256) as u8; size as usize],
+                    })
+                }
+                6 => Request::Surface(SurfaceRequest::Commit {
+                    id: rng.next_u32_range(10000) as u64,
+                }),
+                _ => {
+                    let plane_count = (rng.next_u32_range(4) + 1) as usize;
+                    let planes: Vec<DmabufPlane> = (0..plane_count)
+                        .map(|_| DmabufPlane {
+                            stride: rng.next_u32_range(16384) + 32,
+                            offset: rng.next_u32_range(1048576),
+                            modifier: rng.next_u64(),
+                        })
+                        .collect();
+                    Request::DirectScanout {
+                        width: rng.next_u32_range(4096),
+                        height: rng.next_u32_range(4096),
+                        format: FORMAT_RGBA8888,
+                        planes,
+                    }
+                }
+            };
+            seen.insert(variant);
+            let mut buf = [0u8; MAX_FRAME_LENGTH];
+            let n = encode_into(&mut buf, &req).unwrap();
+            assert_eq!(decode(&buf[..n]), Ok(req));
+        }
+        assert_eq!(seen.len(), 8);
     }
 }
